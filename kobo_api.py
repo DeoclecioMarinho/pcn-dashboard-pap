@@ -4,6 +4,8 @@ Nunca persistir token ou dados pessoais no repositório.
 from __future__ import annotations
 from urllib.parse import urljoin, urlparse
 import requests
+import csv
+import io
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -91,3 +93,61 @@ def carregar(base: str, token: str) -> tuple[dict[str, list[dict]], list[dict]]:
     finally:
         s.close()
     return fontes, estados
+
+
+def ler_csv_media(base: str, token: str, uid: str,
+                   nome_alvo: str = "lista_pagamentos_vaga2.csv") -> tuple[list[dict], str]:
+    """Lê o CSV de referência da 2.ª vaga na secção Media do Kobo.
+    O ficheiro é descarregado apenas de um URL HTTPS do mesmo servidor Kobo.
+    Uma falha aqui não deve impedir o acesso às submissões.
+    """
+    raiz=base.rstrip("/")
+    host=urlparse(raiz).hostname
+    if urlparse(raiz).scheme != "https" or not host:
+        raise KoboError("Servidor Kobo inválido")
+    sess=_session(token)
+    try:
+        url=f"{raiz}/api/v2/assets/{uid}/files/"
+        visitados=set(); ficheiros=[]
+        for _ in range(100):
+            if url in visitados: raise KoboError("Paginação circular na media")
+            visitados.add(url)
+            resp=sess.get(url,timeout=(10,40),allow_redirects=False)
+            resp.raise_for_status()
+            obj=resp.json()
+            if isinstance(obj,dict):
+                ficheiros += obj.get("results",[])
+                seguinte=obj.get("next")
+                if not seguinte: break
+                url=urljoin(raiz+"/",str(seguinte))
+                uri=urlparse(url)
+                if uri.scheme!="https" or uri.hostname!=host or not uri.path.startswith(f"/api/v2/assets/{uid}/files/"):
+                    raise KoboError("Página de media fora do servidor autorizado")
+            elif isinstance(obj,list): ficheiros += obj; break
+            else: raise KoboError("Resposta inesperada de ficheiros media")
+        encontrados=[]
+        for f in ficheiros:
+            fn=str((f.get("metadata") or {}).get("filename", ""))
+            if fn.lower()==nome_alvo.lower(): encontrados.append(f)
+        if not encontrados: return [],"Ficheiro não encontrado em Media: "+nome_alvo
+        # A API pode devolver várias revisões. Preferir a mais recente.
+        ficheiro=encontrados[-1]
+        url=ficheiro.get("content", "")
+        uri=urlparse(str(url))
+        if uri.scheme!="https" or uri.hostname!=host or not uri.path.startswith(f"/api/v2/assets/{uid}/files/"):
+            raise KoboError("Endereço de media não autorizado")
+        response=sess.get(url,timeout=(10,60),allow_redirects=False,stream=True)
+        response.raise_for_status()
+        buffer=bytearray()
+        for bloco in response.iter_content(chunk_size=65536):
+            buffer.extend(bloco)
+            if len(buffer)>10_000_000: raise KoboError("Lista media excede o limite de 10 MB")
+        texto=bytes(buffer).decode("utf-8-sig")
+        itens=list(csv.DictReader(io.StringIO(texto)))
+        if not itens or not {"codigo_recibo","total_previsto_fcfa"}.issubset(itens[0]):
+            raise KoboError("CSV de pagamentos com colunas inesperadas")
+        return itens, "Ligado ("+str(len(itens))+" referências)"
+    except (requests.RequestException,UnicodeError,csv.Error) as exc:
+        raise KoboError("Não foi possível carregar o CSV dos recibos da Media") from exc
+    finally:
+        sess.close()

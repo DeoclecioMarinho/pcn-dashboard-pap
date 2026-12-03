@@ -151,9 +151,10 @@ def pagamentos_de(obs: dict) -> dict | None:
     return {"PAP": "", "Referência": obs["ref"], "Data": obs["data"],
             "Montante (FCFA)": valor, "Liquidação": "Liquidado" if valor is not None and valor > 0 else "Montante a verificar",
             "Fonte": "Pagamento histórico" if obs["fonte"] == "pagamentos_anteriores" else "Pagamento recente",
-            "Vaga": "Por identificar" if obs["fonte"] == "pagamentos_anteriores" else "Formulário recente (vaga a confirmar)",
+            "Vaga": (txt(procurar(obs["raw"],"vaga_pagamento", "vaga", "onda_pagamento", "fase_pagamento")) or "Por identificar"),
             "Bens/Componentes": txt(procurar(obs["raw"],"Tipos_de_ativos_compensados", "tipos_de_ativos", "tipo_de_compensacao")),
             "Meio": txt(procurar(obs["raw"],"Forma_de_pagamento", "forma_de_pagamento")),
+            "Código recibo": txt(procurar(obs["raw"],"codigo_recibo", "idpap", "id_pap", "codigo_pap", "numero_recibo")),
             "Recibo": txt(procurar(obs["raw"],"foto_recibo", "numero_recibo", "referencia_recibo"))}
 
 
@@ -285,3 +286,47 @@ def consolidar(fontes: dict[str, list[dict]]) -> dict:
     return {"pessoas":pessoas,"bens":bens,"pagamentos":pagamentos,"reclamacoes":complaints,
             "tratamentos":trat,"duplicados":potenciais,"pendencias":pendentes,
             "duplicados_submissoes":documentos_duplicados,"stats":stats}
+
+
+
+def enriquecer_previsoes(resultado: dict, itens: list[dict]) -> dict:
+    """Mantém montantes previstos separados dos pagamentos históricos.
+    Identidade/obrigação só é ligada em caso de código do recibo inequívoco.
+    Não calcula saldo após deduções sem correspondência por obrigação.
+    """
+    previsoes=[]; codigos=set(); repetidos=[]
+    for i,x in enumerate(itens):
+        codigo=txt(x.get("codigo_recibo"))
+        if not codigo: continue
+        if codigo in codigos:
+            repetidos.append({"Código":codigo,"Problema":"Repetição do código na lista de recibos"})
+            continue
+        codigos.add(codigo)
+        previsoes.append({"Código recibo":codigo,
+            "Código mestre origem":txt(x.get("id_pap_v2")),
+            "Nome":txt(x.get("nome_pap")),
+            "Origem":txt(x.get("origem_compensacao")),
+            "Pagador":txt(x.get("entidade_pagadora")) or "PCN",
+            "Categoria":txt(x.get("categoria")),
+            "Bem":txt(x.get("descricao_compensacao")) or txt(x.get("bem_afetado")),
+            "Valor bem":dinheiro(x.get("valor_bem_fcfa")),
+            "Subsistência":dinheiro(x.get("valor_subsistencia_fcfa")),
+            "Previsto (FCFA)":dinheiro(x.get("total_previsto_fcfa")),
+            "Região":txt(x.get("regiao")),"Sector":txt(x.get("sector")),
+            "Localidade":txt(x.get("localidade")),
+            "Documento":documento(x.get("numero_documento")),
+            "Telefone":telefone(x.get("telefone"))})
+    resultado["previsoes"]=previsoes
+    resultado["repetidos_lista"]=repetidos
+    resultado["stats"]["referencias_previstas"]=len(previsoes)
+    resultado["stats"]["total_previsto"]=sum(x["Previsto (FCFA)"] or 0 for x in previsoes)
+    # Não ligar a pessoa por nome, nem substituir o ID histórico pelo ID de lista.
+    por_codigo={}
+    for pag in resultado["pagamentos"]:
+        codigo=pag.get("Código recibo", "")
+        if codigo: por_codigo.setdefault(codigo,[]).append(pag)
+    for x in previsoes:
+        pag=por_codigo.get(x["Código recibo"],[])
+        x["Pagamento registado com mesmo código"] = sum(y["Montante (FCFA)"] or 0 for y in pag if y["Montante (FCFA)"] is not None and y["Montante (FCFA)"]>0)
+        x["Correspondência"] = ("Código coincidente — confirmar obrigação" if pag else "Sem ligação financeira demonstrada")
+    return resultado
