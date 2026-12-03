@@ -1,0 +1,27 @@
+{
+  "submissoes_atualizacao": 234,
+  "pessoas_confirmadas_atualizacao": 222,
+  "submissoes_atualizacao_unificadas": 12,
+  "conflitos_atualizacao": 13,
+  "bens_roster": 290,
+  "tipos_bens_roster": {
+    "ÁRVORES": 256,
+    "INFRAESTRUTURAS": 30,
+    "TERRENOS / AGRÍCOLA": 4
+  },
+  "compensacoes_2026": 384,
+  "pessoas_novas_2026_ou_pendentes": 351,
+  "pessoas_total_atuais_e_candidatos": 573,
+  "componentes_financeiros": 504,
+  "pagamentos_original": 297,
+  "pagamentos_original_ligados": 145,
+  "pagamentos_original_nao_ligados": 152,
+  "recibos_previstos_vaga2": 378,
+  "pagamentos_vaga2_recebidos": null,
+  "reclamacoes": 145,
+  "tratamentos": 81,
+  "reclamacoes_com_tratamento": 80,
+  "tratamentos_sem_reclamacao": 1,
+  "montantes_2026_aprovados_na_lista_fcfa": 276314196,
+  "alerta": "IDs e montantes sujeitos a validacao; pagamentos submetidos nao significam pagos confirmados; as vagas antigas nao estao identificadas"
+}
