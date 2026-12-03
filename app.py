@@ -17,7 +17,7 @@ def cfg(key,default=''):
 
 password=cfg('APP_PASSWORD')
 if not password:
-    st.error('Acesso bloqueado. Define APP_PASSWORD numa variável de ambiente ou em .streamlit/secrets.toml. Não publiques o diretório data/.')
+    st.error('Acesso bloqueado: falta configurar APP_PASSWORD. No Windows, fecha esta página e inicia pelo ficheiro INICIAR_WINDOWS.bat. No servidor, define APP_PASSWORD nos segredos da aplicação. Não publiques o diretório data/.')
     st.stop()
 if not st.session_state.get('auth',False):
     st.title('PCN | Sistema integrado de seguimento')
@@ -71,7 +71,7 @@ def normalize_payments_kobo(records, expected):
         code=str(get(r,'codigo_recibo','id','codigo_pap','idpap','codigo_chave')).strip().upper().replace('/2026','')
         try:value=float(get(r,'Montante_pago','montante_pago','valor_pago') or 0)
         except:value=0
-        result.append({'uuid':str(get(r,'_uuid','instanceID') or get(r,'_id')),'codigo_recibo':code,'id_pap':lookup.get(code,''),'vaga':str(get(r,'vaga_pagamento','vaga') or '2.ª vaga (formulário novo)'),'montante_submetido_fcfa':value,'data':str(get(r,'_submission_time','data_pagamento')),'estado':'SUBMETIDO_NAO_VALIDADO','origem':'Kobo — Pagamentos 2.ª vaga'})
+        result.append({'uuid':str(get(r,'_uuid','instanceID') or get(r,'_id')),'codigo_recibo':code,'id_pap':lookup.get(code,''),'vaga':str(get(r,'vaga_pagamento','vaga') or '2.ª vaga (formulário novo)'),'montante_submetido_fcfa':value,'data':str(get(r,'_submission_time','data_pagamento')),'estado':'LIQUIDADO_REGISTADO_KOBO' if value > 0 else 'SEM_PAGAMENTO_NESTA_SUBMISSAO','origem':'Kobo — Pagamentos 2.ª vaga'})
     df=pd.DataFrame(result)
     if len(df):df=df.drop_duplicates(subset='uuid',keep='last')
     return df
@@ -81,79 +81,140 @@ st.sidebar.caption('PCN paga as compensações com origem PCN e PRAE')
 page=st.sidebar.radio('Menu',['Visão geral','Ficha do PAP','Bens e compensações','Pagamentos e vagas','Reclamações e tratamento','Identidades e qualidade','Dados e sincronização'])
 if st.sidebar.button('Terminar sessão'):
     st.session_state.auth=False;st.rerun()
-st.sidebar.caption('Base de trabalho. IDs propostos e saldos não reconciliados. Dados pessoais — acesso restrito.')
+st.sidebar.caption('Pagamentos Kobo = liquidados. IDs de certas pessoas e associação por bem ainda por conciliar. Acesso restrito.')
 
 s=load_summary()
 pap=query('SELECT * FROM PAP_MESTRE')
 regs=query('SELECT * FROM COMPENSACOES')
 comp=query('SELECT * FROM COMPONENTES')
 assets=query('SELECT * FROM BENS_AFETADOS')
-pays=query('SELECT * FROM PAGAMENTOS_HISTORICOS')
+pays=query('SELECT * FROM PAGAMENTOS_LIQUIDADOS_V4')
+review=query('SELECT * FROM NOVOS_A_CONFIRMAR_V4')
+profile_stats=query('SELECT * FROM FICHA_PAP_RESUMO_V4')
 planned=query('SELECT * FROM PAGAMENTOS_PREVISTOS_VAGA2')
 claims=query('SELECT * FROM RECLAMACOES')
 follow=query('SELECT * FROM TRATAMENTOS')
+
+@st.cache_data(show_spinner=False)
+def load_v4():return json.loads((HERE/'data'/'RESUMO_V4.json').read_text(encoding='utf-8'))
+
+sv4=load_v4()
+
+def as_int(v):
+    try:return int(float(str(v).replace(',','.')))
+    except:return 0
 
 def get_wave2():
     v=st.session_state.get('wave2')
     return v if isinstance(v,pd.DataFrame) else pd.DataFrame()
 
 if page=='Visão geral':
-    st.title('Visão geral · PCN / PRAE')
-    st.caption('Uma pessoa pode ter vários bens e várias operações de pagamento. O estado financeiro é conservador: os registos não são liquidações validadas.')
+    st.title('Visão geral · Seguimento de PAP e compensações')
+    st.caption('O PCN efetua os pagamentos de compensações de origem PCN e PRAE. Uma submissão de pagamento Kobo com valor positivo representa compensação liquidada, conforme o procedimento da equipa.')
     a,b,c,d=st.columns(4)
-    a.metric('PAP do PAR atualizado (identidades propostas)',s['pessoas_confirmadas_atualizacao'])
-    b.metric('Novas identidades nas listas a confirmar',s['pessoas_novas_2026_ou_pendentes'])
-    c.metric('Registos de pagamento anterior',s['pagamentos_original'])
-    d.metric('Reclamações recebidas',s['reclamacoes'])
+    a.metric('PAP confirmados na Atualização do PAR',sv4['pap_par_confirmados'])
+    b.metric('Identidades das listas recentes a conferir',sv4['pap_listas_recentes_a_confirmar'])
+    c.metric('Pagamentos liquidados · formulário original',sv4['pagamentos_kobo_efetuados'])
+    d.metric('Reclamações registadas',len(claims))
     a,b,c,d=st.columns(4)
-    a.metric('Bens no roster PAR atualizado',s['bens_roster'])
-    b.metric('Componentes avaliadas',s['componentes_financeiros'])
-    c.metric('Recibos previstos — 2.ª vaga',s['recibos_previstos_vaga2'])
-    d.metric('Reclamações com tratamento',s['reclamacoes_com_tratamento'])
-    st.subheader('Bens confirmados no formulário de Atualização do PAR')
-    counts=pd.DataFrame([{'Categoria':k,'Registos':v} for k,v in s['tipos_bens_roster'].items()])
-    st.bar_chart(counts.set_index('Categoria'))
-    st.subheader('Compensações reavaliadas por origem e tipo')
-    x=regs.groupby(['projeto_origem','categoria'],as_index=False).agg(registos=('id_compensacao','count'),montante=('montante_avaliado_fcfa',lambda c:sum(int(float(v or 0)) for v in c)))
-    show(x)
-    st.info('Não subtrair o valor dos pagamentos históricos das avaliações de 2026 até confirmar a identidade do PAP, o bem e a operação financeira.')
+    a.metric('Total liquidado no Kobo (original)',fmt(sv4['montante_kobo_efetivamente_registado_fcfa']))
+    b.metric('Liquidado ligado a PAP mestre',fmt(sv4['montante_kobo_com_pap_associado_fcfa']))
+    c.metric('Liquidado por ligar a um PAP',fmt(sv4['montante_kobo_sem_pap_associado_fcfa']))
+    d.metric('Recibos previstos · nova vaga',len(planned))
+    wave=get_wave2()
+    if len(wave):
+        valid=wave[wave.estado.eq('LIQUIDADO_REGISTADO_KOBO')]
+        st.metric('Liquidado na 2.ª vaga (dados carregados nesta sessão)',fmt(pd.to_numeric(valid.montante_submetido_fcfa,errors='coerce').fillna(0).sum()))
+        st.caption('O total da 2.ª vaga está limitado às submissões importadas na sessão; não está incluído no total histórico acima.')
+    st.subheader('O que significa cada estado')
+    st.info('**Liquidado:** pagamento com valor positivo registado no Kobo. **Por conciliar:** já pago, mas a identidade do beneficiário ou o bem específico ainda não ficou seguramente ligado à base mestre. **Previsto:** consta da lista de recibos e não equivale a pagamento.')
+    a,b=st.columns(2)
+    with a:
+        st.subheader('Bens identificados no PAR atualizado')
+        counts=pd.DataFrame([{'Categoria':k,'Registos':v} for k,v in s['tipos_bens_roster'].items()])
+        st.bar_chart(counts.set_index('Categoria'))
+    with b:
+        st.subheader('Compensações reavaliadas por origem')
+        st.bar_chart(regs.assign(valor=pd.to_numeric(regs.montante_avaliado_fcfa,errors='coerce').fillna(0)).groupby('projeto_origem').valor.sum())
+    st.caption('Não calcular um saldo por bem subtraindo pagamentos históricos genéricos às avaliações de 2026: podem ser obrigações diferentes. A liquidação existe mesmo que a afetação a um bem esteja pendente.')
 
 elif page=='Ficha do PAP':
-    st.title('Ficha integrada do PAP')
-    st.caption('Pesquisa única: nome, ID proposto, código antigo do PAR ou código do recibo. O mesmo PAP mantém várias linhas de bens e pagamentos.')
-    lookup=st.text_input('Pesquisar PAP ou código',placeholder='Ex.: nome, PAP-PCN-000001 ou P-48')
+    st.title('Ficha única do PAP')
+    st.caption('Uma pessoa, vários bens, compensações, pagamentos liquidados e reclamações. A lista de 2026 também origina fichas, mesmo quando os técnicos não utilizaram a Atualização do PAR.')
+    lookup=st.text_input('Procurar por nome, ID único, documento, telefone, código antigo ou código do recibo',placeholder='Ex.: P-48, PAP-PCN-000001, nome…')
     filtered=pap.copy()
     if lookup.strip():
-        ids=set(filtered[filtered.apply(lambda r:simple(lookup) in simple(r['id_pap']+' '+r['nome']+' '+r['localidade']+' '+r['doc']),axis=1)].id_pap)
+        ids=set(filtered[filtered.apply(lambda r:simple(lookup) in simple(' '.join(str(r.get(c,'')) for c in ['id_pap','nome','localidade','doc','phone'])),axis=1)].id_pap)
         alias=query('SELECT DISTINCT id_pap,codigo_origem FROM CORRESPONDENCIAS')
         ids|=set(alias[alias.codigo_origem.map(lambda v:simple(lookup) in simple(v))].id_pap)
+        codes=regs[regs.codigo_recibo.map(lambda v:simple(lookup) in simple(v))]
+        ids|=set(codes.id_pap)
         filtered=filtered[filtered.id_pap.isin(ids)]
-    if len(filtered)==0:st.warning('Não foi encontrado um PAP com esses dados.');st.stop()
-    st.caption(f'{len(filtered)} identidade(s) encontradas')
+    if filtered.empty:st.warning('Sem correspondência segura. Verifica também a lista de identidades a confirmar.');st.stop()
+    st.caption(f'{len(filtered)} ficha(s) encontradas')
     choices=filtered[['id_pap','nome','localidade']].apply(lambda r:f"{r['id_pap']} | {r['nome']} | {r['localidade']}",axis=1).tolist()
-    chosen=st.selectbox('Selecionar ficha',choices,index=0)
+    chosen=st.selectbox('Selecionar PAP',choices,index=0)
     pid=chosen.split(' | ')[0]
     record=pap[pap.id_pap.eq(pid)].iloc[0]
-    if record['estado_identidade']!='CONFIRMADO_ATUALIZACAO_PAR':st.warning('PAP incluído pelas listas recentes, mas ainda não associado com segurança à validação do PAR. Não marcar como identidade confirmada.')
-    c1,c2,c3=st.columns(3)
-    c1.metric('ID único proposto',pid)
-    c2.metric('N.º de bens no roster',len(assets[assets.id_pap.eq(pid)]))
-    c3.metric('Pagamentos históricos submetidos',len(pays[pays.id_pap.eq(pid)]))
-    st.write(f"**PAP:** {record['nome']} · **Localidade:** {record['localidade']} · **Estado:** {record['estado_identidade']}")
-    tabs=st.tabs(['Bens do PAR','Compensações recentes','Pagamentos','Reclamações','Códigos e atualizações'])
-    with tabs[0]:show(assets[assets.id_pap.eq(pid)],['id_bem','categoria_bem','especificacao','quantidade','area_m2','estado','possivel_repeticao','uuid_registo'])
+    a=assets[assets.id_pap.eq(pid)];c=regs[regs.id_pap.eq(pid)];items=comp[comp.id_pap.eq(pid)]
+    paid=pays[pays.id_pap.eq(pid)]
+    planned_this=planned[planned.id_pap.eq(pid)]
+    wave=get_wave2()
+    wave_this=wave[wave.id_pap.eq(pid)] if len(wave) and 'id_pap' in wave.columns else pd.DataFrame()
+    st.markdown(f"### {record['nome']}")
+    st.write(f"**ID mestre proposto:** `{pid}` · **Localidade:** {record['localidade']} · **Origem das compensações:** {record['origem_compensacao'] or 'Por identificar'}")
+    if record['estado_identidade']=='CONFIRMADO_ATUALIZACAO_PAR':
+        st.success('Identidade baseada na Atualização do PAR. Os dados dos bens históricos e os valores reavaliados permanecem identificados pela respetiva fonte.')
+    else:
+        st.warning('Identidade proveniente das listas mais recentes, ainda sem ligação segura à Atualização do PAR. Isto não anula a compensação nem implica que a pessoa seja inválida.')
+    c1,c2,c3,c4=st.columns(4)
+    c1.metric('Compensações avaliadas (listas 2026)',fmt(pd.to_numeric(c.montante_avaliado_fcfa,errors='coerce').fillna(0).sum()))
+    oldpaid=pd.to_numeric(paid.montante_liquidado_fcfa,errors='coerce').fillna(0).sum()
+    c2.metric('Já liquidado e associado ao PAP (Kobo antigo)',fmt(oldpaid))
+    c3.metric('Pagamentos liquidados ligados',len(paid))
+    c4.metric('Bens no roster de atualização',len(a))
+    if len(wave_this):
+        v=wave_this[wave_this.estado.eq('LIQUIDADO_REGISTADO_KOBO')]
+        st.metric('2.ª vaga carregada: valor liquidado deste PAP',fmt(pd.to_numeric(v.montante_submetido_fcfa,errors='coerce').fillna(0).sum()))
+    st.caption('O montante recebido acima abrange apenas operações ligadas com segurança a este ID. Pagamentos ainda sem associação estão no histórico global; podem corresponder a este PAP e precisam de ligação antes de calcular o recebido total definitivo.')
+    tabs=st.tabs(['Bens afetados','Compensações atribuídas','Pagamentos recebidos','Reclamações','Identificação e histórico'])
+    with tabs[0]:
+        st.markdown('**Bens registados no formulário de atualização**')
+        show(a,['id_bem','categoria_bem','especificacao','quantidade','area_m2','estado','possivel_repeticao','uuid_registo'])
+        if len(a)==0:
+            st.info('Sem roster na Atualização do PAR. Consultar as compensações recentes abaixo; isto é esperado para alguns novos PAP não atualizados pelos técnicos.')
     with tabs[1]:
-        show(regs[regs.id_pap.eq(pid)],['codigo_recibo','projeto_origem','categoria','montante_avaliado_fcfa','situacao','regra_ligacao'])
-        show(comp[comp.id_pap.eq(pid)],['id_componente','tipo_componente','descricao','quantidade','valor_avaliado_fcfa','estado_validacao'])
+        st.markdown('**Compensações das listas reavaliadas (PCN e PRAE)**')
+        show(c,['codigo_recibo','projeto_origem','categoria','montante_avaliado_fcfa','regra_ligacao'])
+        st.markdown('**Parcelas discriminadas: bem físico, subsistência e outras componentes**')
+        show(items,['id_componente','tipo_componente','descricao','quantidade','valor_avaliado_fcfa'])
+        if len(planned_this):
+            st.markdown('**Recibos da operação prevista**')
+            show(planned_this,['codigo_recibo','projeto_origem','categoria','montante_previsto_fcfa','vaga_prevista'])
+        st.caption('Valores reavaliados e recibos previstos não são somados entre si. Saldo por bem apenas após associação do pagamento à mesma componente.')
     with tabs[2]:
-        show(pays[pays.id_pap.eq(pid)],['id_pagamento','codigo_historico','familia','montante_submetido_fcfa','modalidade','vaga','validacao_financeira','uuid_kobo'])
-        wave=get_wave2()
-        if len(wave):show(wave[wave.id_pap.eq(pid)])
-        show(planned[planned.id_pap.eq(pid)],['codigo_recibo','categoria','montante_previsto_fcfa','vaga_prevista','estado'])
-    with tabs[3]:show(claims[claims.id_pap.eq(pid)],['id_reclamacao','categoria','prioridade','tem_tratamento','estado_vinculo'])
+        st.markdown('**Pagamentos liquidados — formulário original Kobo**')
+        show(paid,['id_pagamento','codigo_historico','nome_recolhido','familia','montante_liquidado_fcfa','modalidade','data_submissao','vaga_reconciliada','estado_pagamento_v4','uuid_kobo'])
+        st.markdown('**Pagamentos da 2.ª vaga carregados nesta sessão**')
+        if len(wave_this):show(wave_this)
+        else:st.info('Não existem submissões da 2.ª vaga carregadas para esta ficha. A lista prevista de recibos não é um comprovativo de pagamento.')
+        st.warning('Se a pessoa tiver um pagamento histórico ainda por associar ao ID mestre, esse valor não aparece nesta ficha. A ligação será feita sem alterar o pagamento que já foi realizado.') if record['estado_identidade']!='CONFIRMADO_ATUALIZACAO_PAR' else None
+    with tabs[3]:
+        cc=claims[claims.id_pap.eq(pid)]
+        show(cc,['id_reclamacao','data_registo','categoria','prioridade','tem_tratamento','estado_vinculo'])
+        if len(cc):
+            codes=cc.id_reclamacao.tolist()
+            show(follow[follow.id_reclamacao.isin(codes)],['id_reclamacao','estado','resultado','responsavel','data_resolucao','sla_cumprido'])
+        st.caption('Reclamações sem correspondência segura ao PAP continuam no módulo de reclamações e não são apagadas.')
     with tabs[4]:
+        st.write('**Identificação:**',{'documento':record['doc'],'telefone':record['phone'],'região':record['regiao'],'sector':record['sector'],'n.º atualizações PAR':record['n_atualizacoes']})
+        st.markdown('**Códigos antigos e fontes**')
         show(query('SELECT fonte,codigo_origem,uuid,regra FROM CORRESPONDENCIAS WHERE id_pap = ?',(pid,)))
         show(query('SELECT uuid,codigo_par,nome_declarado,novo_ou_antigo_informado FROM CONFIRMACOES_PAR WHERE id_pap = ?',(pid,)))
+        rr=review[review.id_provisorio.eq(pid)]
+        if len(rr):
+            st.markdown('**Verificação proposta para esta identidade**')
+            show(rr[['prioridade','possiveis_ids_par_confirmado','indicadores_correspondencia','acao_sugerida','estado_revisao']])
 
 elif page=='Bens e compensações':
     st.title('Bens afetados e compensações')
@@ -165,24 +226,26 @@ elif page=='Bens e compensações':
     show(group,['id_componente','id_pap','projeto_origem','categoria','tipo_componente','descricao','quantidade','valor_avaliado_fcfa','estado_validacao'])
 
 elif page=='Pagamentos e vagas':
-    st.title('Pagamentos · histórico e 2.ª vaga')
-    st.caption('O formulário original foi usado em pelo menos dois momentos: por isso não atribuí uma vaga à força. A 2.ª vaga é separada pelo formulário de origem.')
+    st.title('Pagamentos liquidados e vagas')
+    st.caption('Os registos com montante pago no Kobo representam compensações liquidadas. O formulário original foi usado em dois momentos e as vagas antigas não foram atribuídas por suposição.')
     c1,c2,c3=st.columns(3)
-    c1.metric('Histórico registado',len(pays))
-    c2.metric('Histórico ligado a identidade',s['pagamentos_original_ligados'])
-    c3.metric('Por associar',s['pagamentos_original_nao_ligados'])
-    tab1,tab2=st.tabs(['Formulário original','Formulário 2.ª vaga'])
+    c1.metric('Pagamentos Kobo original liquidados',sv4['pagamentos_kobo_efetuados'])
+    c2.metric('Montante liquidado · Kobo original',fmt(sv4['montante_kobo_efetivamente_registado_fcfa']))
+    c3.metric('Operações sem ID mestre seguro',sv4['pagamentos_kobo_sem_pap_associado'])
+    st.warning(f"Existem {sv4['pagamentos_kobo_sem_pap_associado']} operações já pagas, no total de {fmt(sv4['montante_kobo_sem_pap_associado_fcfa'])}, que ainda não foram ligadas a uma identidade com segurança. Não são pagamentos pendentes: falta apenas conciliar a pessoa e/ou o bem.")
+    tab1,tab2=st.tabs(['Pagamentos do formulário original','2.ª vaga — previsto e efetivamente registado'])
     with tab1:
-        st.write('**Valores submetidos, não validados financeiramente:**',fmt(pd.to_numeric(pays.montante_submetido_fcfa,errors='coerce').fillna(0).sum()))
-        show(pays,['id_pagamento','id_pap','codigo_historico','nome_recolhido','familia','montante_submetido_fcfa','vaga','estado_ligacao','validacao_financeira','uuid_kobo'])
+        show(pays,['id_pagamento','id_pap','codigo_historico','nome_recolhido','familia','montante_liquidado_fcfa','modalidade','vaga_reconciliada','ligacao_pap','estado_pagamento_v4','uuid_kobo'],maxrows=400)
     with tab2:
-        st.metric('Recibos previstos',len(planned))
+        st.metric('Recibos previstos na nova lista',len(planned))
         v=get_wave2()
-        st.metric('Submissões obtidas do novo formulário',len(v))
         if len(v):
-            count=v.groupby('codigo_recibo').size()
-            st.warning(f'{int((count>1).sum())} códigos com mais de uma submissão. Pode ser pagamento parcial ou duplicação: exige verificação.') if (count>1).any() else None
+            x=v[v.estado.eq('LIQUIDADO_REGISTADO_KOBO')]
+            st.metric('Montante liquidado nas submissões carregadas da 2.ª vaga',fmt(pd.to_numeric(x.montante_submetido_fcfa,errors='coerce').fillna(0).sum()))
+            count=x.groupby('codigo_recibo').size()
+            if (count>1).any():st.warning(f'{int((count>1).sum())} códigos repetidos no Kobo (podem ser pagamentos parciais ou duplicações a verificar).')
             show(v)
+        else:st.info('Ainda não foram carregadas submissões efetivas da 2.ª vaga. A lista de 378 recibos é apenas uma previsão.')
         show(planned,['codigo_recibo','id_pap','projeto_origem','categoria','montante_previsto_fcfa','estado'])
 
 elif page=='Reclamações e tratamento':
@@ -199,19 +262,32 @@ elif page=='Reclamações e tratamento':
     st.caption('Os nomes e os dados de reclamações confidenciais não são apresentados nesta vista geral.')
 
 elif page=='Identidades e qualidade':
-    st.title('Identidades e qualidade de dados')
-    st.caption('Casos duvidosos não são unidos automaticamente; o histórico permanece disponível e rastreável.')
+    st.title('Identidades a confirmar e controlo de qualidade')
+    st.caption('As listas recentes têm valor próprio: uma pessoa pode não ter sido atualizada no PAR por falha de procedimento. O objetivo é ligar identidades, não excluir automaticamente beneficiários.')
     a,b,c=st.columns(3)
-    a.metric('Atualizações do PAR unificadas',s['submissoes_atualizacao_unificadas'])
-    b.metric('Conflitos entre atualizações',s['conflitos_atualizacao'])
-    c.metric('Pagamentos sem ligação segura',s['pagamentos_original_nao_ligados'])
-    st.subheader('Conflitos de identidade')
-    show(query('SELECT * FROM CONFLITOS_DE_IDENTIDADE'))
-    st.subheader('Exceções operacionais')
-    types=st.multiselect('Filtrar problemas',sorted(query('SELECT DISTINCT tipo FROM EXCECOES').tipo.tolist()))
-    e=query('SELECT * FROM EXCECOES')
-    show(e if not types else e[e.tipo.isin(types)],maxrows=800)
-    st.info('As correspondências propostas precisam de uma aprovação formal antes de servirem como chave permanente para pagamentos.')
+    a.metric('Identidades novas por confirmar',len(review))
+    b.metric('Com possível correspondência no PAR',sv4['identidades_para_revisao_com_possivel_match'])
+    c.metric('Pagamentos liquidados ainda sem PAP mestre',sv4['pagamentos_kobo_sem_pap_associado'])
+    tab1,tab2,tab3=st.tabs(['Lista dos 351 novos','Conflitos na atualização','Pagamentos sem identidade ligada'])
+    with tab1:
+        search=st.text_input('Pesquisar na lista de identidades',placeholder='Nome, recibo, código ou localidade')
+        levels=st.multiselect('Prioridade',sorted(review.prioridade.unique()))
+        rr=review.copy()
+        if levels:rr=rr[rr.prioridade.isin(levels)]
+        if search.strip():rr=rr[rr.apply(lambda r:simple(search) in simple(' '.join(str(r.get(c,'')) for c in ['nome','id_provisorio','codigos_recibo','localidade','documento','telefone','possiveis_ids_par_confirmado'])),axis=1)]
+        st.caption(f'{len(rr)} identidade(s) nesta seleção')
+        show(rr,['prioridade','id_provisorio','nome','localidade','codigos_recibo','origem_pcn_prae','tipo_compensacao','montante_previsto_2026_fcfa','possiveis_ids_par_confirmado','indicadores_correspondencia','estado_revisao'],maxrows=600)
+        st.download_button('Descarregar lista completa para revisão (CSV)',data=review.to_csv(index=False,sep=';').encode('utf-8-sig'),file_name='NOVOS_A_CONFIRMAR_V4.csv',mime='text/csv')
+        st.info('Prioridade alta/média são indícios para revisão, não prova de duplicação. O ficheiro inclui colunas para a decisão da equipa e o ID definitivo.')
+    with tab2:show(query('SELECT * FROM CONFLITOS_DE_IDENTIDADE'))
+    with tab3:
+        unlinked=pays[pays.id_pap.eq('')]
+        show(unlinked,['id_pagamento','codigo_historico','nome_recolhido','documento_recolhido','localidade','familia','montante_liquidado_fcfa','uuid_kobo'],maxrows=300)
+        st.info('Estes pagamentos já foram efetuados. A pendência é associar a pessoa ao registo mestre e, depois, o pagamento à compensação correta.')
+    st.subheader('Outras exceções dos dados')
+    errs=query('SELECT * FROM EXCECOES')
+    kinds=st.multiselect('Tipos de exceção',sorted(errs.tipo.unique()))
+    show(errs if not kinds else errs[errs.tipo.isin(kinds)],maxrows=600)
 
 elif page=='Dados e sincronização':
     st.title('Fontes e sincronização do Kobo')
@@ -239,6 +315,6 @@ elif page=='Dados e sincronização':
             try:
                 records=fetch_submissions(host,'agy224ftGKYtHtwxx6VMUe',token)
                 st.session_state['wave2']=normalize_payments_kobo(records,planned)
-                st.success(f'{len(st.session_state["wave2"])} submissões carregadas. Ainda por validar financeiramente.')
+                st.success(f'{len(st.session_state["wave2"])} submissões carregadas. Registos com montante pago positivo contam como liquidados.')
             except Exception as e:st.error(f'Falhou a consulta à API: {type(e).__name__} — {str(e)[:180]}')
-    st.warning('Site de consulta, não um sistema bancário. Sem validação financeira, o saldo liquidado não é apresentado como definitivo.')
+    st.info('Pagamento registado no Kobo = compensação liquidada. A validação pendente é a associação à identidade e à componente; por isso o saldo por bem mantém-se por conciliar.')

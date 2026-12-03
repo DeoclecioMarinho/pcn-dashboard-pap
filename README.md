@@ -1,59 +1,85 @@
-# PCN — Sistema Integrado de Seguimento V3
+# PCN — Sistema Integrado de Seguimento V4
 
-**Versão de trabalho — 03/12/2026.** Não altera o servidor Kobo. Consolidação com base na **Atualização do PAR**, não na lista antiga de 2022. PCN paga compensações com origem PCN e PRAE.
+**Versão de análise e testes internos — dezembro de 2026.** É um site Streamlit privado, não um sistema público em produção. Os dados contêm informações pessoais e financeiras.
 
-## Fontes integradas
+## Acesso bloqueado / arranque simplificado no Windows
 
-- Atualização do PAR (`aoVP6hNo7AVnZHfn4wfRXi`): 234 submissões, com roster de 290 bens.
-- Pagamento original (`aT8W7Hx5DMt89PLPv5Tjqp`): 297 submissões. Foi usado em mais de um momento; **não** atribuír automaticamente todas à 1.ª vaga.
-- Pagamento 2.ª vaga (`agy224ftGKYtHtwxx6VMUe`): lista prevista de 378 recibos. **Não foram fornecidas as submissões reais** da segunda vaga; importar CSV ou conectar API para ver as submissões.
-- Registo de reclamações (`aZY9JySfeYVp6t8GuwKrok`): 145 reclamações.
-- Seguimento de reclamações (`aR6oJHJxqMy4wTBL58Jb9f`): 81 tratamentos.
-- Listas reavaliadas de 2026: 384 referências, 504 componentes financeiras com origem PCN ou PRAE e PCN como pagador.
+A mensagem **"Acesso bloqueado. Define APP_PASSWORD..."** significa que o servidor não recebeu a palavra-passe de acesso. A base de dados não foi perdida.
 
-## Regras de identidade
+**Modo recomendado para utilização local:** faz duplo clique em `INICIAR_WINDOWS.bat`. O iniciador prepara o ambiente Python, solicita uma palavra-passe com pelo menos 12 caracteres (sem a mostrar), inicia o site apenas em `http://localhost:8501` e não guarda a palavra-passe em disco. Introduz no site a mesma palavra-passe que definiste quando o iniciador perguntou. É necessário defini-la novamente em cada arranque.
 
-1. **Somente registos da Atualização PAR constituem a base de PAP confirmados**. O levantamento de 2022 é histórico, não cria automaticamente pessoas confirmadas.
-2. As 234 submissões são agrupadas em 222 identidades propostas usando documentos e nomes consistentes, ou código PAR e nome consistente. Há 12 submissões agrupadas; os 290 bens originais permanecem ligados às suas submissões, sem se perderem com o agrupamento.
-3. Os novos beneficiários das listas financeiras que não conseguem ser ligados com prova forte entram como **candidatos por confirmar**. Não são automaticamente declarados PAP confirmados. Possíveis coincidências apenas por nome/localidade são deixadas para verificação, para evitar fundir pessoas distintas.
-4. Os IDs gerados são **propostos**. Antes de se tornarem chaves definitivas, guardar/certificar a tabela de correspondências. Se reconstruíres a base, confirma a preservação destes IDs.
-5. Um PAP pode ter **vários bens**, **várias componentes financeiras**, **vários pagamentos** e **várias reclamações**. Uma reclamação pode ser anónima ou de não-PAP e ter vários tratamentos.
+**Alternativa manual, no PowerShell (na pasta do projeto):**
 
-## Regras financeiras
+```powershell
+$env:APP_PASSWORD = "UMA_PALAVRA_PASSE_FORTE_COM_12_OU_MAIS_CARACTERES"
+python -m streamlit run app.py
+```
 
-- Valores de infraestruturas são os da **reavaliação**, com a subsistência discriminada.
-- Árvores mantêm as quantidades e os valores explícitos das listas, com divergências sinalizadas; não inventar nem recalcular valores sem autorização.
-- O histórico Kobo contém **submissões**, não pagamentos bancários validados. Os saldos permanecem sem valor confirmado até a equipa financeira validar os comprovativos e a ligação à componente específica.
-- Não confundir várias submissões para o mesmo PAP com duplicações: podem representar bens diferentes, pagamentos parciais ou várias vagas.
-- A vaga dos pagamentos do formulário antigo está marcada **MOMENTO_POR_CLARIFICAR**. No novo formulário, a segunda vaga está identificada pela origem do formulário.
+**Streamlit Community Cloud / alojamento:** configura `APP_PASSWORD = "..."` em **App settings > Secrets**. Em vez de criar um ficheiro secreto no repositório, usa o gestor de segredos da plataforma. Não publiques `data/`, `originais/`, a base SQLite, tokens ou credenciais num repositório público. A autenticação com uma palavra-passe partilhada é provisória e não substitui permissões por utilizador para produção.
+
+## Regra operacional confirmada pela coordenação
+
+- **Pagamento registado com valor positivo no formulário Kobo = compensação liquidada**. Na base histórica original há **297 registos, totalizando 81 005 142 FCFA**.
+- **145 pagamentos**, equivalentes a **43 975 000 FCFA**, foram ligados automaticamente ao registo mestre com evidência suficientemente forte.
+- Outros **152 pagamentos**, num total de **37 030 142 FCFA**, **foram pagos**, mas continuam por associar à pessoa no registo mestre; nunca os apresentar como *não pagos*.
+- O formulário original foi usado em diferentes momentos. A vaga não é deduzida nem inventada; fica `POR_CLARIFICAR` até confirmação das datas/campanhas.
+- A lista de **378 recibos previstos da 2.ª vaga** indica pagamentos planeados, **não** confirma que tenham ocorrido. O site pode consultar/submeter um CSV de registos reais do novo formulário em sessão ou consultar a API de leitura do Kobo.
+- **A compensação de origem PRAE é paga pelo PCN.** A origem permanece visível em cada componente.
+
+## Identidades e novas listas
+
+- O formulário de Atualização do PAR é a fonte dos PAP confirmados, atualmente **222 identidades propostas**, após conciliar 234 submissões, sem descartar os 290 registos de bens do roster.
+- **351 identidades provisórias** foram criadas a partir de listas de 2026 sem ligação segura ao formulário de Atualização. **Não significa que sejam inelegíveis**: os técnicos podem não ter registado esses PAP ou os seus bens na atualização.
+- A revisão automática identificou **20 possíveis correspondências com PAP confirmados**. São hipóteses, não fusões; exigem confronto de identidade. O ficheiro `data/NOVOS_A_CONFIRMAR_V4.csv` contém recibos, contactos, valores, origem, suspeitas e campos de decisão.
+- Há **13 conflitos entre submissões** da Atualização do PAR; são apresentados separadamente.
+- **Um PAP = um ID mestre proposto; vários bens, componentes, pagamentos e reclamações.** IDs continuam propostos até a equipa aprovar a correspondência, mesmo quando já aparecem na ficha.
+
+## Nova ficha individual
+
+Pesquisar por nome, documento, telefone, ID mestre, códigos antigos ou código de recibo. A ficha mostra cinco separadores:
+
+1. **Bens afetados**, incluindo roster histórico completo, sem multiplicar PAP.
+2. **Compensações atribuídas**, com bens físicos e compensações de subsistência separadas, PCN/PRAE e montantes das listas reavaliadas.
+3. **Pagamentos recebidos**, com todas as operações já liquidadas ligadas com segurança ao PAP, independente da vaga, e com a 2.ª vaga carregada da API ou CSV.
+4. **Reclamações**, com os tratamentos associados pelo código da reclamação quando o PAP foi ligado com segurança.
+5. **Identificação e histórico**, códigos antigos, UUIDs da atualização, dados de origem e alerta de revisão.
+
+**Importante:** o valor total recebido na ficha é o mínimo já atribuído de forma segura à pessoa. Outros pagamentos *também liquidados* podem ainda estar entre as 152 operações sem ID associado. É incorreto subtrair indiscriminadamente esses pagamentos dos valores reavaliados de 2026: pode tratar-se de outra compensação/bem/época. O saldo por componente será calculado depois de associar cada pagamento à obrigação certa. Não é necessária uma nova confirmação de que o pagamento aconteceu.
 
 ## Executar em Windows
 
-Dentro da pasta descompactada (Python 3.11+):
+Com Python 3.11+ instalado, descompacta o pacote privado, e na pasta do projeto:
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-$env:APP_PASSWORD="COLOCA_AQUI_UMA_PALAVRA_PASSE_FORTE"
+$env:APP_PASSWORD="DEFINIR_PALAVRA_PASSE_FORTE"
 streamlit run app.py
 ```
 
-Opcional: para carregar a 2.ª vaga em tempo real, define `KOBO_BASE_URL` e um **token novo** `KOBO_TOKEN_NOVO` como variáveis de ambiente/segredos. A integração com Kobo é **apenas leitura**. O token antigo partilhado no chat deve ser revogado.
+Os dados históricos e a base SQLite já estão incluídos. Para **reconstruir localmente** a partir dos snapshots fornecidos:
 
-O site não foi executado neste ambiente porque o pacote `streamlit` não está instalado. O código passa na compilação Python e os testes da base. É uma versão para testes internos; a palavra-passe única não substitui SSO, perfis de acesso, auditoria e backups necessários em produção.
+```powershell
+python construir_base.py
+python preparar_v4.py
+```
 
-## Conteúdo
+Para consultar submissões futuras da 2.ª vaga pela API Kobo (apenas leitura), define `KOBO_TOKEN_NOVO` (token renovado) e, se necessário, `KOBO_BASE_URL`. O formulário é `agy224ftGKYtHtwxx6VMUe`. Também podes importar um CSV de submissões reais no separador **Dados e sincronização**. Esta importação é temporária na sessão de navegação; o sistema ainda não mantém sincronização automática persistente.
 
-- `app.py`: site privado Streamlit, incluindo ficha individual do PAP, componentes, pagamentos históricos e 2.ª vaga, reclamações, qualidade de dados e importação da 2.ª vaga.
-- `kobo.py`: consulta de API Kobo, sem escrita.
-- `data/PCN_Seguimento_Integrado_V3.sqlite`: base integrada local.
-- `data/*.csv`: cópias de trabalho (contêm dados pessoais).
-- `originais/`: snapshots dos ficheiros de origem usados para reconstruir a base. As exportações XLSX originais foram convertidas em CSV sem perder as linhas nem os UUIDs.
-- `construir_base.py`: recomposição local. Não escreve na API Kobo.
-- `tests/`: testes de integridade.
-- `Auditoria_Integracao_PCN_V3.xlsx`: resumo e exceções para a equipa.
+## Arquivos importantes
 
-## Segurança
+- `app.py`: site e ficha PAP.
+- `preparar_v4.py`: regras para liquidação e lista de identidades; não escreve no Kobo.
+- `data/FICHA_PAP_RESUMO_V4.csv`: resumo por ID.
+- `data/NOVOS_A_CONFIRMAR_V4.csv`: **351** identidades e campos para validação pela equipa.
+- `data/PAGAMENTOS_LIQUIDADOS_V4.csv`: pagamentos históricos liquidados, com a ligação ou pendência do PAP, preservando UUIDs.
+- `data/PCN_Seguimento_Integrado_V3.sqlite`: snapshot com tabelas V3 e tabelas V4 adicionais.
+- `data/RESUMO_V4.json`: contagens e montantes auditáveis.
+- `originais/`: cópias das fontes para rastreabilidade.
 
-**Privado**: contém nomes, documentos, telefones e valores financeiros. Não publicar `data/`, `originais/`, a base SQLite, ficheiros de reclamações nem o pacote completo num repositório público. Um site público não deve expor nenhuma destas bases. Proteger o servidor, usar HTTPS e acesso individual, e tratar separadamente reclamações confidenciais.
+## Segurança e limites
+
+**Não colocar num repositório público** o ZIP privado, ficheiros de `data/`, `originais/` ou fotografias. O acesso por uma palavra-passe partilhada é apenas provisório: antes de entrar em produção devem existir contas individuais, papéis diferenciados, HTTPS, backups e auditoria de alterações. Reclamações confidenciais requerem permissões e proteção próprias.
+
+O site foi verificado por compilação e testes de consistência. A execução completa do Streamlit e a consulta real à API Kobo ainda não foram verificadas neste ambiente. Não foram efetuadas alterações no servidor Kobo.
