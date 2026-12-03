@@ -1,0 +1,12 @@
+Correção do erro ImportError (V6) — 03/12/2026
+
+O pacote contém versões consistentes de app.py, kobo_api.py e motor.py.
+Foi verificado, com o Python, que os símbolos usados por app.py existem:
+from kobo_api import FORMULARIOS, carregar, ler_csv_media, KoboError
+from motor import consolidar, enriquecer_previsoes
+
+Para instalar: colocar TODOS os ficheiros na raiz do mesmo repositório, substituindo os anteriores.
+Confirmar que não existe uma pasta ou ficheiro com outro nome kobo_api a sombrear kobo_api.py.
+Guardar via Commit changes e reiniciar/reboot Streamlit Cloud.
+Se ainda houver erro, consultar a ÚLTIMA LINHA dos logs (normalmente 'cannot import name ... from ...').
+Não colocar credenciais no GitHub; preservar Secrets (APP_PASSWORD, KOBO_TOKEN, KOBO_BASE_URL).
