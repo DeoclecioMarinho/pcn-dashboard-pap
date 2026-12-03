@@ -27,8 +27,8 @@ def segredo(chave: str) -> str:
 
 def autenticar():
     pw=segredo("APP_PASSWORD")
-    if len(pw) < 12:
-        st.error("Acesso bloqueado: define APP_PASSWORD (mínimo 12 caracteres) nas Secrets do Streamlit Cloud.")
+    if not pw:
+        st.error("Acesso bloqueado: define APP_PASSWORD nas Secrets do Streamlit Cloud.")
         st.stop()
     if st.session_state.get("autenticado"):
         return
