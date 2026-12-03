@@ -1,28 +1,44 @@
-# PCN/PRAE — V6 integral, correção de importação
+# PCN · Sistema Integrado de Seguimento V6 — Web profissional
 
-Esta é a **versão integral** do dashboard, não uma interface simplificada.
-O ficheiro `app.py` incorpora o código completo e compatível de `kobo_api.py`,
-`motor.py` e `analise.py`. Por isso **não depende** desses três ficheiros
-no GitHub, mesmo que permaneçam versões antigas no repositório.
+Aplicação Streamlit para os cinco formulários KoboToolbox. **Não inclui dados pessoais nem token.**
 
-## Instalação no GitHub / Streamlit Cloud
+## Configuração
 
-1. Na raiz do repositório `pcn-dashboard-pap`, substitui `app.py`
-   pelo desta pasta e atualiza `requirements.txt`.
-2. Faz **Commit changes**, verifica o commit no ramo que o Streamlit utiliza,
-   e depois **Reboot app** no Streamlit Cloud.
-3. Mantém nas Secrets `APP_PASSWORD`, `KOBO_TOKEN` e `KOBO_BASE_URL`.
-   `VIEWER_PASSWORD` é opcional. Nunca publiques o token.
-4. Não carregues a pasta de dados pessoais no GitHub.
+Coloca **app.py**, **requirements.txt** e **.gitignore** na raiz do repositório GitHub. O sistema é autocontido: já não importa `kobo_api.py`, `motor.py` ou `analise.py`. Podes remover os ficheiros antigos do repositório para evitar confusões.
 
-Podes deixar os antigos `kobo_api.py`, `motor.py` e `analise.py` no repositório:
-esta versão do `app.py` usa as versões compatíveis incorporadas.
+Streamlit Cloud → Manage app → Settings → Secrets:
 
-## Validação
+```toml
+APP_PASSWORD = "ESCOLHE_TUA_PALAVRA_PASSE"
+KOBO_TOKEN = "TOKEN_NOVO_DO_KOBO"
+KOBO_BASE_URL = "https://kf.kobotoolbox.org"
+# VIEWER_PASSWORD = "OUTRA_PALAVRA_PASSE"
+```
 
-Foram testados a compilação do código e os módulos incorporados, bem como
-os seis testes locais de lógica da V6. O arranque no teu Streamlit Cloud
-e a autenticação da API Kobo não foram verificados nesta sessão.
+O endereço base tem de corresponder ao servidor real dos formulários. Faz commit e reboot da aplicação. O token não deve ser partilhado no GitHub. Protege a aplicação e o acesso ao repositório, pois os dados incluem documentos, contactos, informações financeiras e reclamações.
 
-Se persistir um erro, o log completo deverá indicar o tipo exato de
-`ImportError` ou outra exceção.
+## Cinco formulários
+
+- Atualização do PAR: `aoVP6hNo7AVnZHfn4wfRXi`
+- Pagamento histórico Lote I: `aT8W7Hx5DMt89PLPv5Tjqp`
+- Pagamento recente: `agy224ftGKYtHtwxx6VMUe`
+- Registo reclamações: `aZY9JySfeYVp6t8GuwKrok`
+- Tratamento reclamações: `aR6oJHJxqMy4wTBL58Jb9f`
+
+A lista de compensações será lida de `lista_pagamentos_vaga2.csv` no **Media** do formulário recente. Se não estiver disponível, os pagamentos históricos e as reclamações continuam consultáveis, mas os valores previstos não são apresentados como completos.
+
+## Definições e limitações
+
+O PAR 2022 é referência histórica; a confirmação do PAP vem do formulário de atualização, quando existente. PAP novos da reavaliação recente são conservados como identidades provisórias, não descartados.
+
+Um PAP pode ter vários bens e várias operações de pagamento. Valores positivos registados no Kobo são liquidados. **Montantes previstos** e **montantes liquidados** não são automaticamente subtraídos para produzir saldo ou taxa de execução: só uma correspondência comprovada por obrigação permite essa operação.
+
+O PCN é a entidade pagadora das compensações de origem PCN e PRAE. A vaga do formulário histórico não é assumida automaticamente.
+
+IDs gerados automaticamente em sessão são operacionais, não definitivos: para edições, correções e decisões de reconciliação persistentes, será necessária base mestre privada.
+
+Trata-se de uma aplicação de consulta, não de registo de pagamentos. Não altera dados do Kobo.
+
+## Testes
+
+O código foi verificado por compilação Python e o motor por testes com dados sintéticos. O servidor Kobo real e o ambiente Streamlit Cloud ainda dependem de validação na instalação.

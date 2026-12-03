@@ -1,15 +1,11 @@
-# Segredos e dados pessoais: NUNCA publicar
+__pycache__/
+.pytest_cache/
 .streamlit/secrets.toml
 .env
-.env.*
 data/
 *.sqlite
-*.sqlite3
 *.db
 *.xlsx
+*.xls
 *.csv
 *.zip
-__pycache__/
-*.py[cod]
-.venv/
-venv/
