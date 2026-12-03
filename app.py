@@ -1,739 +1,350 @@
-"""PCN — Sistema Integrado de Seguimento V6.
-Versão web monolítica: não importa ficheiros auxiliares locais.
-Token e passwords apenas em Secrets do Streamlit Cloud.
-"""
+"""PCN/PRAE V6 — sistema integrado Web. Sem bases locais privadas no GitHub."""
 from __future__ import annotations
-
-# === ACESSO KOBO (antigo kobo_api.py) ===
-"""Consulta direta, paginada e autenticada à API v2 do KoboToolbox.
-Nunca persistir token ou dados pessoais no repositório.
-"""
-from urllib.parse import urljoin, urlparse
-import requests
-import csv
-import io
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-
-FORMULARIOS = {
-    "par": ("Atualização do PAR", "aoVP6hNo7AVnZHfn4wfRXi"),
-    "pagamentos_anteriores": ("Registo de Pagamentos — Lote I", "aT8W7Hx5DMt89PLPv5Tjqp"),
-    "pagamentos_recentes": ("Pagamentos — formulário recente", "agy224ftGKYtHtwxx6VMUe"),
-    "reclamacoes": ("Registo de reclamações", "aZY9JySfeYVp6t8GuwKrok"),
-    "tratamentos": ("Seguimento e tratamento de reclamações", "aR6oJHJxqMy4wTBL58Jb9f"),
-}
-
-class KoboError(RuntimeError):
-    pass
-
-
-def _session(token: str) -> requests.Session:
-    s = requests.Session()
-    s.headers.update({"Authorization": "Token " + token, "Accept": "application/json"})
-    retry = Retry(total=3, backoff_factor=0.7, status_forcelist=[429, 500, 502, 503, 504],
-                  allowed_methods=frozenset(["GET"]))
-    s.mount("https://", HTTPAdapter(max_retries=retry))
-    return s
-
-
-def ler_submissoes(session: requests.Session, base: str, uid: str, max_paginas: int = 1000) -> list[dict]:
-    raiz = base.rstrip("/")
-    if urlparse(raiz).scheme != "https" or not urlparse(raiz).hostname:
-        raise KoboError("KOBO_BASE_URL tem de ser um endereço HTTPS válido.")
-    host = urlparse(raiz).hostname
-    url = f"{raiz}/api/v2/assets/{uid}/data/"
-    resultados: list[dict] = []
-    visitados = set()
-    for _ in range(max_paginas):
-        if url in visitados:
-            raise KoboError("Paginação circular detetada no Kobo.")
-        visitados.add(url)
-        response = session.get(url, params={"format": "json", "limit": 1000} if len(visitados) == 1 else None,
-                               timeout=(10, 75), allow_redirects=False)
-        if response.status_code in (301, 302, 303, 307, 308):
-            raise KoboError("O servidor devolveu um redirecionamento inesperado.")
-        if response.status_code == 401:
-            raise KoboError("Token Kobo inválido ou expirado (401).")
-        if response.status_code == 403:
-            raise KoboError("Sem autorização para ler este formulário (403).")
-        if response.status_code == 404:
-            raise KoboError("Formulário inexistente neste servidor ou UID incorreto (404).")
-        try:
-            response.raise_for_status()
-        except requests.RequestException as exc:
-            raise KoboError(f"Erro HTTP {response.status_code} na consulta Kobo.") from exc
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise KoboError("O Kobo devolveu uma resposta não JSON.") from exc
-        if isinstance(payload, list):
-            resultados.extend(x for x in payload if isinstance(x, dict))
-            return resultados
-        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-            raise KoboError("Formato da resposta Kobo inesperado.")
-        resultados.extend(x for x in payload["results"] if isinstance(x, dict))
-        nxt = payload.get("next")
-        if not nxt:
-            return resultados
-        url = urljoin(raiz + "/", str(nxt))
-        p = urlparse(url)
-        if p.scheme != "https" or p.hostname != host or not p.path.startswith("/api/v2/assets/"):
-            raise KoboError("Paginação fora do domínio Kobo autorizado bloqueada.")
-    raise KoboError("Limite de paginação atingido. Rever volume de dados e configuração.")
-
-
-def carregar(base: str, token: str) -> tuple[dict[str, list[dict]], list[dict]]:
-    """Não lança erro global por uma fonte indisponível; reporta erros por formulário."""
-    s = _session(token)
-    fontes: dict[str, list[dict]] = {}
-    estados: list[dict] = []
-    try:
-        for chave, (rotulo, uid) in FORMULARIOS.items():
-            try:
-                registos = ler_submissoes(s, base, uid)
-                fontes[chave] = registos
-                estados.append({"Fonte": rotulo, "UID": uid, "Estado": "Ligado", "Submissões": len(registos), "Detalhe": ""})
-            except (KoboError, requests.RequestException) as exc:
-                fontes[chave] = []
-                estados.append({"Fonte": rotulo, "UID": uid, "Estado": "Erro", "Submissões": None, "Detalhe": str(exc)})
-    finally:
-        s.close()
-    return fontes, estados
-
-
-def ler_csv_media(base: str, token: str, uid: str,
-                   nome_alvo: str = "lista_pagamentos_vaga2.csv") -> tuple[list[dict], str]:
-    """Lê o CSV de referência da 2.ª vaga na secção Media do Kobo.
-    O ficheiro é descarregado apenas de um URL HTTPS do mesmo servidor Kobo.
-    Uma falha aqui não deve impedir o acesso às submissões.
-    """
-    raiz=base.rstrip("/")
-    host=urlparse(raiz).hostname
-    if urlparse(raiz).scheme != "https" or not host:
-        raise KoboError("Servidor Kobo inválido")
-    sess=_session(token)
-    try:
-        url=f"{raiz}/api/v2/assets/{uid}/files/"
-        visitados=set(); ficheiros=[]
-        for _ in range(100):
-            if url in visitados: raise KoboError("Paginação circular na media")
-            visitados.add(url)
-            resp=sess.get(url,timeout=(10,40),allow_redirects=False)
-            resp.raise_for_status()
-            obj=resp.json()
-            if isinstance(obj,dict):
-                ficheiros += obj.get("results",[])
-                seguinte=obj.get("next")
-                if not seguinte: break
-                url=urljoin(raiz+"/",str(seguinte))
-                uri=urlparse(url)
-                if uri.scheme!="https" or uri.hostname!=host or not uri.path.startswith(f"/api/v2/assets/{uid}/files/"):
-                    raise KoboError("Página de media fora do servidor autorizado")
-            elif isinstance(obj,list): ficheiros += obj; break
-            else: raise KoboError("Resposta inesperada de ficheiros media")
-        encontrados=[]
-        for f in ficheiros:
-            fn=str((f.get("metadata") or {}).get("filename", ""))
-            if fn.lower()==nome_alvo.lower(): encontrados.append(f)
-        if not encontrados: return [],"Ficheiro não encontrado em Media: "+nome_alvo
-        # A API pode devolver várias revisões. Preferir a mais recente.
-        ficheiro=encontrados[-1]
-        url=ficheiro.get("content", "")
-        uri=urlparse(str(url))
-        if uri.scheme!="https" or uri.hostname!=host or not uri.path.startswith(f"/api/v2/assets/{uid}/files/"):
-            raise KoboError("Endereço de media não autorizado")
-        response=sess.get(url,timeout=(10,60),allow_redirects=False,stream=True)
-        response.raise_for_status()
-        buffer=bytearray()
-        for bloco in response.iter_content(chunk_size=65536):
-            buffer.extend(bloco)
-            if len(buffer)>10_000_000: raise KoboError("Lista media excede o limite de 10 MB")
-        texto=bytes(buffer).decode("utf-8-sig")
-        itens=list(csv.DictReader(io.StringIO(texto)))
-        if not itens or not {"codigo_recibo","total_previsto_fcfa"}.issubset(itens[0]):
-            raise KoboError("CSV de pagamentos com colunas inesperadas")
-        return itens, "Ligado ("+str(len(itens))+" referências)"
-    except (requests.RequestException,UnicodeError,csv.Error) as exc:
-        raise KoboError("Não foi possível carregar o CSV dos recibos da Media") from exc
-    finally:
-        sess.close()
-
-
-# === RECONCILIAÇÃO (antigo motor.py) ===
-"""Reconciliação conservadora PCN: identidade, bens, pagamentos e reclamações.
-
-Somente evidência forte agrega identidades; o motor NÃO considera nome igual
-suficiente, nem deduz vaga a partir do título do formulário antigo.
-"""
-from collections import defaultdict
-from datetime import datetime
-from difflib import SequenceMatcher
-from hashlib import sha256
-import re
-import unicodedata
-
-
-def norm(value) -> str:
-    if value is None: return ""
-    s = unicodedata.normalize("NFKD", str(value))
-    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
-    s = re.sub(r"[^a-z0-9]+", "_", s)
-    return s.strip("_")
-
-
-def txt(value) -> str:
-    if isinstance(value, (list, dict)): return ""
-    return "" if value is None else str(value).strip()
-
-
-def documento(value) -> str:
-    return re.sub(r"[^A-Z0-9]", "", txt(value).upper())
-
-
-def nome(value) -> str:
-    return " ".join(norm(value).split("_"))
-
-
-def telefone(value) -> str:
-    digits = re.sub(r"\D", "", txt(value))
-    if len(digits) == 12 and digits.startswith("245"): digits = digits[3:]
-    return digits if len(digits) >= 7 else ""
-
-
-def dinheiro(value) -> float | None:
-    if value is None or str(value).strip() == "": return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool): return float(value)
-    v = txt(value).replace("FCFA", "").replace("XOF", "").replace(" ", "").replace("\u00a0", "")
-    if "," in v and "." in v:
-        v = v.replace(".", "").replace(",", ".") if v.rfind(",") > v.rfind(".") else v.replace(",", "")
-    elif "," in v:
-        v = v.replace(",", ".") if len(v.split(",")[-1]) <= 2 else v.replace(",", "")
-    elif "." in v and len(v.split(".")[-1]) == 3:
-        v = v.replace(".", "")
-    try: return float(v)
-    except ValueError: return None
-
-
-def folhas(reg: dict, prefix: str = "") -> dict:
-    out = {}
-    for k, v in reg.items():
-        key = (prefix + "/" if prefix else "") + str(k)
-        if isinstance(v, dict): out.update(folhas(v, key))
-        elif not isinstance(v, list): out[key] = v
-    return out
-
-
-def procurar(reg: dict, *aliases, default=""):
-    flat = folhas(reg)
-    targets = [norm(a) for a in aliases]
-    items = [(norm(k),v) for k,v in flat.items()]
-    for target in targets:
-        for key, value in items:
-            if key == target and txt(value): return value
-    for target in targets:
-        for key, value in items:
-            if key.endswith("_" + target) and txt(value): return value
-    return default
-
-
-def referencia(rec: dict, fonte: str, i: int) -> str:
-    v = procurar(rec, "_uuid", "_id")
-    return f"{fonte}:{v}" if txt(v) else f"{fonte}:sem_id:{i}"
-
-
-def observacao(rec: dict, fonte: str, i: int) -> dict:
-    if fonte == "par":
-        name = procurar(rec, "Nome completo do PAP", "nome_pap", "Lista PAP de localidade", "nome")
-        doc = procurar(rec, "Numero do documento", "n_doc", "ndoc")
-        phone = procurar(rec, "Telefone", "contato_pap", "contacto", "contacto_pap")
-        pap = procurar(rec, "idpap", "id_pap", "codigo_pap")
-    else:
-        name = procurar(rec, "nomePAP", "nome_pap", "nome", "Nome completo do PAP")
-        doc = procurar(rec, "ndoc", "n_doc", "referencia_id", "Numero do documento")
-        phone = procurar(rec, "Contatoto", "contacto", "contato", "telefone")
-        pap = procurar(rec, "idpap", "id_pap", "codigo_pap", "id")
-    return {
-        "ref": referencia(rec, fonte, i), "fonte": fonte, "raw": rec,
-        "nome": txt(name), "nome_norm": nome(name), "documento": documento(doc),
-        "telefone": telefone(phone), "codigo_pap": txt(pap),
-        "regiao": txt(procurar(rec, "regiao", "Região")),
-        "sector": txt(procurar(rec, "sector", "Sector", "setor")),
-        "localidade": txt(procurar(rec, "localidade", "Selecione a localidade", "novalocalidade")),
-        "data": txt(procurar(rec, "_submission_time", "end", "data_pagamento", "start")),
-    }
-
-
-def _igual_nome(a: dict, b: dict) -> bool:
-    n1, n2 = a["nome_norm"], b["nome_norm"]
-    return bool(n1 and n2 and (n1 == n2 or SequenceMatcher(None, n1, n2).ratio() >= .88))
-
-
-def _conflito(a: dict, b: dict) -> bool:
-    if a["documento"] and b["documento"] and a["documento"] != b["documento"]: return True
-    if a["nome_norm"] and b["nome_norm"] and SequenceMatcher(None, a["nome_norm"], b["nome_norm"]).ratio() < .57: return True
-    return False
-
-
-def _evidencia_forte(a: dict, b: dict) -> str:
-    if _conflito(a,b): return ""
-    if a["documento"] and a["documento"] == b["documento"]: return "Documento igual"
-    if a["codigo_pap"] and a["codigo_pap"] == b["codigo_pap"] and _igual_nome(a,b): return "Código PAP e nome"
-    if a["telefone"] and a["telefone"] == b["telefone"] and _igual_nome(a,b): return "Telefone e nome"
-    return ""
-
-
-def repeticoes(obj, caminho=""):
-    """Recolhe repeat groups, sem transformar listas de anexos em bens."""
-    if isinstance(obj, dict):
-        for k,v in obj.items():
-            path = f"{caminho}/{k}" if caminho else k
-            if isinstance(v, list) and v and all(isinstance(z, dict) for z in v):
-                if any(x in norm(path) for x in ("bens_afetados", "bens_impactados", "inventario")):
-                    for item in v: yield path, item
-            elif isinstance(v, dict): yield from repeticoes(v, path)
-
-
-def bens_de(obs: dict) -> list[dict]:
-    if obs["fonte"] != "par": return []
-    out=[]
-    for path, item in repeticoes(obs["raw"]):
-        out.append({"PAP": "", "Tipo": txt(procurar(item,"Tipos de bens impactados", "tipos_de_bens_impactados", "tipo_bem")),
-                    "Especificação": txt(procurar(item,"Especificar", "especificar", "descricao")),
-                    "Quantidade": procurar(item,"Quantidade", "quantidade", default=""),
-                    "Área (m²)": procurar(item,"Superficie em m²", "superficie_em_m", "area", default=""),
-                    "Observação": txt(procurar(item,"Observação", "observacao")), "Origem":obs["ref"]})
-    return out
-
-
-def pagamentos_de(obs: dict) -> dict | None:
-    if not obs["fonte"].startswith("pagamentos_"): return None
-    valor = dinheiro(procurar(obs["raw"],"Montante_pago", "montante_pago", "valor_pago", "valor_pagamento", "montante"))
-    # A declaração operacional é que um pagamento registado com montante positivo está liquidado.
-    return {"PAP": "", "Referência": obs["ref"], "Data": obs["data"],
-            "Montante (FCFA)": valor, "Liquidação": "Liquidado" if valor is not None and valor > 0 else "Montante a verificar",
-            "Fonte": "Pagamento histórico" if obs["fonte"] == "pagamentos_anteriores" else "Pagamento recente",
-            "Vaga": (txt(procurar(obs["raw"],"vaga_pagamento", "vaga", "onda_pagamento", "fase_pagamento")) or "Por identificar"),
-            "Bens/Componentes": txt(procurar(obs["raw"],"Tipos_de_ativos_compensados", "tipos_de_ativos", "tipo_de_compensacao")),
-            "Meio": txt(procurar(obs["raw"],"Forma_de_pagamento", "forma_de_pagamento")),
-            "Código recibo": txt(procurar(obs["raw"],"codigo_recibo", "idpap", "id_pap", "codigo_pap", "numero_recibo")),
-            "Recibo": txt(procurar(obs["raw"],"foto_recibo", "numero_recibo", "referencia_recibo"))}
-
-
-def _id_reclamacao(rec:dict) -> str:
-    return txt(procurar(rec, "id_reclamacao", "ID_Reclama_o_id_reclamacao", "numero_recla"))
-
-
-def consolidar(fontes: dict[str, list[dict]]) -> dict:
-    obs=[]; documentos_duplicados=[]; raw_vistos=set(); ignorados=0
-    for fonte in ("par", "pagamentos_anteriores", "pagamentos_recentes"):
-        for i, rec in enumerate(fontes.get(fonte, [])):
-            if not isinstance(rec, dict): continue
-            o=observacao(rec,fonte,i)
-            if o["ref"] in raw_vistos:
-                documentos_duplicados.append({"Fonte": fonte, "Referência": o["ref"], "Motivo":"Mesmo ID de submissão repetido na origem"})
-                continue
-            raw_vistos.add(o["ref"])
-            if not any(o[k] for k in ("nome", "documento", "telefone", "codigo_pap")):
-                o["sem_identidade"]=True; ignorados+=1
-            obs.append(o)
-    n=len(obs); parent=list(range(n))
-    def root(i):
-        while parent[i] != i:
-            parent[i]=parent[parent[i]]; i=parent[i]
-        return i
-    membros_por_raiz={i:[i] for i in range(n)}
-    def unir(a,b):
-        r1,r2=root(a),root(b)
-        if r1==r2: return
-        # Uma cadeia de ligações não pode juntar documentos contraditórios.
-        left=membros_por_raiz[r1]; right=membros_por_raiz[r2]
-        if any(_conflito(obs[x],obs[y]) for x in left for y in right): return
-        if len(left)<len(right): r1,r2=r2,r1; left,right=right,left
-        parent[r2]=r1
-        membros_por_raiz[r1]=left+right
-        del membros_por_raiz[r2]
-    indices=defaultdict(list)
-    for i,o in enumerate(obs):
-        if o.get("sem_identidade"): continue
-        for k in ("documento","codigo_pap","telefone"):
-            if o[k]: indices[(k,o[k])].append(i)
-    for (k,_), ids in indices.items():
-        for i in range(len(ids)):
-            for j in range(i+1,len(ids)):
-                if _evidencia_forte(obs[ids[i]],obs[ids[j]]): unir(ids[i],ids[j])
-    grupos=defaultdict(list)
-    for i,o in enumerate(obs): grupos[root(i)].append(i)
-    pessoas=[]; mapa={}; bens=[]; pagamentos=[]; pendentes=[]
-    for ids in grupos.values():
-        grupo=[obs[i] for i in ids]
-        prior=sorted(grupo,key=lambda o:(o["fonte"]!="par", not bool(o["documento"]), not bool(o["nome"])))
-        first=prior[0]
-        docs=sorted(set(o["documento"] for o in grupo if o["documento"]))
-        chaves_nominais=sorted((o["nome_norm"],o["telefone"]) for o in grupo if o["nome_norm"] and o["telefone"])
-        codigos=sorted((o["codigo_pap"],o["nome_norm"]) for o in grupo if o["codigo_pap"] and o["nome_norm"])
-        if docs: chave="DOC:"+docs[0]
-        elif codigos: chave="COD:"+"|".join(codigos[0])
-        elif chaves_nominais: chave="TEL:"+"|".join(chaves_nominais[0])
-        else: chave="REF:"+sorted(o["ref"] for o in grupo)[0]
-        codigo="PAP-"+sha256(chave.encode()).hexdigest()[:10].upper()
-        pessoa={"ID":codigo,"Nome":next((o["nome"] for o in prior if o["nome"]),"(sem nome)"),
-                "Documento":next((o["documento"] for o in prior if o["documento"]),""),
-                "Telefone":next((o["telefone"] for o in prior if o["telefone"]),""),
-                "Código PAP":next((o["codigo_pap"] for o in prior if o["codigo_pap"]),""),
-                "Região":next((o["regiao"] for o in prior if o["regiao"]),""),
-                "Sector":next((o["sector"] for o in prior if o["sector"]),""),
-                "Localidade":next((o["localidade"] for o in prior if o["localidade"]),""),
-                "PAR": "Atualizado" if any(o["fonte"]=="par" for o in grupo) else "Sem atualização PAR",
-                "Registos fonte": len(grupo), "Observações": [o["ref"] for o in grupo]}
-        pessoas.append(pessoa)
-        for i in ids:
-            o=obs[i]; mapa[o["ref"]]=codigo
-            for row in bens_de(o): row["PAP"]=codigo; bens.append(row)
-            p=pagamentos_de(o)
-            if p: p["PAP"]=codigo if not o.get("sem_identidade") else "Por conciliar"; pagamentos.append(p)
-        if first.get("sem_identidade"):
-            pendentes.append({"Tipo":"Identidade ausente","Referência":first["ref"],"Detalhe":"Não foi possível identificar PAP nesta submissão"})
-    # As reclamações não são presumidas reclamações do PAP só pelo nome do reclamante.
-    complaints=[]; trat=[]
-    for i, r in enumerate(fontes.get("reclamacoes",[])):
-        if not isinstance(r,dict):continue
-        confid=norm(procurar(r,"confidencial")) in ("sim","yes","true","1")
-        category=txt(procurar(r,"categoria_principal"))
-        detalhes=" ".join(txt(procurar(r,x)) for x in ("social_tipo","ambiental_tipo","outro_tipo"))
-        privacy=confid or any(s in norm(category+" "+detalhes) for s in ("vbg", "violencia", "abuso", "exploracao_sexual", "assedio_sexual"))
-        complaints.append({"ID reclamação":_id_reclamacao(r),"Data":txt(procurar(r,"data_registo","_submission_time")),
-                           "Região":txt(procurar(r,"regiao")),"Sector":txt(procurar(r,"sector")),
-                           "Localidade":txt(procurar(r,"localidade")),
-                           "Categoria": "Reservada" if privacy else category,
-                           "Estado":"Registada", "Prioridade": "Reservada" if privacy else txt(procurar(r,"prioridade_nivel")),
-                           "Privacidade": "Reservada" if privacy else "Normal",
-                           "Referência":referencia(r,"reclamacoes",i)})
-    for i,r in enumerate(fontes.get("tratamentos",[])):
-        if not isinstance(r,dict):continue
-        trat.append({"ID reclamação":_id_reclamacao(r),"Estado":txt(procurar(r,"estado","resultado")),
-                     "Data":txt(procurar(r,"data_resolucao","_submission_time")),
-                     "Responsável":txt(procurar(r,"responsavel_cgr", "responsavel")),
-                     "Referência":referencia(r,"tratamentos",i)})
-    por_recl=defaultdict(list)
-    for t in trat:
-        if t["ID reclamação"]: por_recl[t["ID reclamação"]].append(t)
-    for c in complaints:
-        matches=por_recl.get(c["ID reclamação"],[])
-        if matches:
-            c["Estado"]=matches[-1]["Estado"] or "Com seguimento"
-            c["N.º tratamentos"]=len(matches)
-        else:c["N.º tratamentos"]=0
-    potenciais=[]; byname=defaultdict(list)
-    for p in pessoas:
-        if p["Nome"] != "(sem nome)": byname[nome(p["Nome"])].append(p)
-    for _,lista in byname.items():
-        if len(lista)>1:
-            for a_i in range(len(lista)):
-                for b_i in range(a_i+1,len(lista)):
-                    a,b=lista[a_i],lista[b_i]
-                    if len(potenciais)>=500:break
-                    potenciais.append({"PAP A":a["ID"],"PAP B":b["ID"],"Nome":a["Nome"],
-                                       "Motivo":"Nome igual, identidade não reunida automaticamente",
-                                       "Documentos distintos": bool(a["Documento"] and b["Documento"] and a["Documento"]!=b["Documento"])})
-    for p in pagamentos:
-        if p["Montante (FCFA)"] is None or p["Montante (FCFA)"] <= 0:
-            pendentes.append({"Tipo":"Montante não positivo/inválido","Referência":p["Referência"],"Detalhe":"Rever campo financeiro"})
-    stats={"submissoes":sum(len(v) for v in fontes.values()),"observacoes":len(obs),"pap":len(pessoas),
-           "pap_sem_par":sum(p["PAR"]!="Atualizado" for p in pessoas),
-           "pagamentos":len(pagamentos),
-           "pagamentos_positivos":sum(p["Montante (FCFA)"] is not None and p["Montante (FCFA)"]>0 for p in pagamentos),
-           "pago":sum(p["Montante (FCFA)"] for p in pagamentos if p["Montante (FCFA)"] is not None and p["Montante (FCFA)"]>0),
-           "bens":len(bens),"reclamacoes":len(complaints),"tratamentos":len(trat)}
-    return {"pessoas":pessoas,"bens":bens,"pagamentos":pagamentos,"reclamacoes":complaints,
-            "tratamentos":trat,"duplicados":potenciais,"pendencias":pendentes,
-            "duplicados_submissoes":documentos_duplicados,"stats":stats}
-
-
-
-def enriquecer_previsoes(resultado: dict, itens: list[dict]) -> dict:
-    """Mantém montantes previstos separados dos pagamentos históricos.
-    Identidade/obrigação só é ligada em caso de código do recibo inequívoco.
-    Não calcula saldo após deduções sem correspondência por obrigação.
-    """
-    previsoes=[]; codigos=set(); repetidos=[]
-    for i,x in enumerate(itens):
-        codigo=txt(x.get("codigo_recibo"))
-        if not codigo: continue
-        if codigo in codigos:
-            repetidos.append({"Código":codigo,"Problema":"Repetição do código na lista de recibos"})
-            continue
-        codigos.add(codigo)
-        previsoes.append({"Código recibo":codigo,
-            "Código mestre origem":txt(x.get("id_pap_v2")),
-            "Nome":txt(x.get("nome_pap")),
-            "Origem":txt(x.get("origem_compensacao")),
-            "Pagador":txt(x.get("entidade_pagadora")) or "PCN",
-            "Categoria":txt(x.get("categoria")),
-            "Bem":txt(x.get("descricao_compensacao")) or txt(x.get("bem_afetado")),
-            "Valor bem":dinheiro(x.get("valor_bem_fcfa")),
-            "Subsistência":dinheiro(x.get("valor_subsistencia_fcfa")),
-            "Previsto (FCFA)":dinheiro(x.get("total_previsto_fcfa")),
-            "Região":txt(x.get("regiao")),"Sector":txt(x.get("sector")),
-            "Localidade":txt(x.get("localidade")),
-            "Documento":documento(x.get("numero_documento")),
-            "Telefone":telefone(x.get("telefone"))})
-    resultado["previsoes"]=previsoes
-    resultado["repetidos_lista"]=repetidos
-    resultado["stats"]["referencias_previstas"]=len(previsoes)
-    resultado["stats"]["total_previsto"]=sum(x["Previsto (FCFA)"] or 0 for x in previsoes)
-    # Não ligar a pessoa por nome, nem substituir o ID histórico pelo ID de lista.
-    por_codigo={}
-    for pag in resultado["pagamentos"]:
-        codigo=pag.get("Código recibo", "")
-        if codigo: por_codigo.setdefault(codigo,[]).append(pag)
-    for x in previsoes:
-        pag=por_codigo.get(x["Código recibo"],[])
-        x["Pagamento registado com mesmo código"] = sum(y["Montante (FCFA)"] or 0 for y in pag if y["Montante (FCFA)"] is not None and y["Montante (FCFA)"]>0)
-        x["Correspondência"] = ("Código coincidente — confirmar obrigação" if pag else "Sem ligação financeira demonstrada")
-    return resultado
-
-
-# === INTERFACE STREAMLIT (antigo app.py) ===
-"""Sistema Integrado de Seguimento PCN — apenas Streamlit Web.
-Dados lidos exclusivamente da API Kobo, sem ficheiros locais de PAP.
-"""
-from datetime import datetime, timezone
 import hmac
 import os
 import time
+from datetime import datetime, timezone
+from collections import Counter
+
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="PCN | Seguimento de PAP", page_icon="📋", layout="wide")
+from kobo_api import FORMULARIOS, KoboError, carregar, ler_csv_media
+from motor import consolidar, enriquecer_previsoes, nome
+from analise import construir_indice, incluir_identidades_das_listas, resumo_por_pessoa, estado_reclamacoes, agregados
+
+st.set_page_config(page_title="PCN | Sistema Integrado V6", page_icon="📊", layout="wide", initial_sidebar_state="expanded")
 st.markdown("""<style>
-.block-container {padding-top: 1.55rem; max-width: 1450px;}
-[data-testid="stMetric"] {border: 1px solid #d7dee7; border-radius: 9px; padding: 12px;}
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap');
+html, body, [class*="css"], [data-testid="stAppViewContainer"] {font-family:'DM Sans',sans-serif;}
+[data-testid="stAppViewContainer"] {background:#f6f8fb;}
+[data-testid="stSidebar"] {background:#0f2440;}
+[data-testid="stSidebar"] * {color:#e9eff8 !important;}
+[data-testid="stSidebar"] div[data-testid="stRadio"] label {padding:8px 4px;}
+.block-container {max-width:1500px;padding-top:1.3rem;padding-bottom:2rem;}
+h1,h2,h3 {letter-spacing:-.02em;color:#152941;}
+h1 {font-size:2rem !important;font-weight:750 !important;}
+h2 {font-size:1.34rem !important;}
+[data-testid="stMetric"] {background:white;border:1px solid #e4e9f1;border-radius:13px;padding:16px 18px;box-shadow:0 2px 10px rgba(20,38,70,.025);}
+[data-testid="stMetricLabel"] {font-size:0.82rem;}
+[data-testid="stMetricValue"] {font-size:1.45rem;}
+div[data-testid="stVerticalBlockBorderWrapper"] {background:white;border-color:#e1e8f0;border-radius:14px;}
+[data-testid="stDataFrame"] {border:1px solid #e6ebf2;border-radius:9px;}
+.pcn-kicker {letter-spacing:.11em;text-transform:uppercase;color:#467399;font-size:.72rem;font-weight:700;margin-bottom:.4rem;}
+.pcn-hero {background:linear-gradient(105deg,#123454,#1b4b67);padding:20px 25px;color:white;border-radius:16px;margin-bottom:20px;}
+.pcn-hero h2 {color:white!important;margin:0;font-size:1.5rem!important;}
+.pcn-hero p {color:#d5e4ec;margin:.25rem 0 0;font-size:.87rem;}
+.pcn-eyebrow {font-size:.8rem;color:#708296;}
+.pcn-pill {background:#e8f1f4;color:#20506e;padding:3px 9px;border-radius:25px;font-size:.75rem;}
 </style>""", unsafe_allow_html=True)
 
 
-def segredo(chave: str) -> str:
+def secret(key, default=""):
     try:
-        return str(st.secrets.get(chave, os.getenv(chave, ""))).strip()
-    except (FileNotFoundError, KeyError):
-        return str(os.getenv(chave, "")).strip()
+        value=st.secrets.get(key, os.getenv(key, default))
+        return str(value or "").strip()
+    except (FileNotFoundError, KeyError, RuntimeError):
+        return str(os.getenv(key,default)).strip()
 
 
-def autenticar():
-    pw=segredo("APP_PASSWORD")
+def login():
+    pw=secret("APP_PASSWORD")
     if not pw:
-        st.error("Acesso bloqueado: define APP_PASSWORD nas Secrets do Streamlit Cloud.")
+        st.error("Acesso reservado. Configura APP_PASSWORD nas Secrets do Streamlit.")
         st.stop()
-    if st.session_state.get("autenticado"):
+    if st.session_state.get('logged'):
         return
-    st.title("PCN — Acesso reservado")
-    st.info("Sistema com informações pessoais e financeiras dos PAP. Acesso exclusivo a utilizadores autorizados.")
-    with st.form("acesso"):
-        entrada=st.text_input("Palavra-passe", type="password")
-        enviar=st.form_submit_button("Entrar", type="primary")
-    if enviar:
-        viewer=segredo("VIEWER_PASSWORD")
-        if hmac.compare_digest(entrada.encode("utf-8"),pw.encode("utf-8")):
-            st.session_state["autenticado"]=True
-            st.session_state["perfil"]="gestao"
-            st.rerun()
-        elif viewer and not hmac.compare_digest(viewer.encode("utf-8"),pw.encode("utf-8")) and hmac.compare_digest(entrada.encode("utf-8"),viewer.encode("utf-8")):
-            st.session_state["autenticado"]=True
-            st.session_state["perfil"]="consulta"
-            st.rerun()
-        else: st.error("Palavra-passe incorreta.")
+    st.markdown('<div class="pcn-kicker">Unidade de Gestão do Projeto</div>', unsafe_allow_html=True)
+    st.title("PCN · Sistema Integrado de Seguimento")
+    st.caption("Acesso reservado aos dados dos PAP, compensações, pagamentos e reclamações.")
+    with st.form('login'):
+        entered=st.text_input("Palavra-passe",type="password")
+        submitted=st.form_submit_button("Entrar",type="primary")
+    if submitted:
+        viewer=secret("VIEWER_PASSWORD")
+        if hmac.compare_digest(entered.encode(),pw.encode()):
+            st.session_state['logged']=True;st.session_state['role']='gestao';st.rerun()
+        elif viewer and not hmac.compare_digest(viewer.encode(),pw.encode()) and hmac.compare_digest(entered.encode(),viewer.encode()):
+            st.session_state['logged']=True;st.session_state['role']='consulta';st.rerun()
+        else:
+            st.error("Palavra-passe incorreta.")
     st.stop()
 
 
-def dataframe(dados, colunas=None, height=300):
-    if not dados:
-        st.caption("Não existem registos nesta secção com os dados disponíveis.")
-        return
-    df=pd.DataFrame(dados)
-    if colunas: df=df[[c for c in colunas if c in df.columns]]
-    st.dataframe(df, use_container_width=True, height=height, hide_index=True)
+def money(v):
+    try:
+        if v is None or pd.isna(v):return "—"
+        return f"{float(v):,.0f}".replace(","," ")+" FCFA"
+    except (ValueError,TypeError):return "—"
 
 
-def fcfa(v):
-    if v is None:return "—"
-    return f"{float(v):,.0f}".replace(",", " ") + " FCFA"
+def table(rows, cols=None, key=None, height=380):
+    if rows is None or len(rows)==0:
+        st.info("Não há registos disponíveis para os filtros atuais.")
+        return pd.DataFrame()
+    df=pd.DataFrame(rows)
+    if cols: df=df[[c for c in cols if c in df.columns]]
+    st.dataframe(df,hide_index=True,use_container_width=True,height=height,key=key)
+    return df
 
 
-def baixar(dados, titulo, ficheiro, key):
-    if dados:
-        csv=pd.DataFrame(dados).to_csv(index=False).encode("utf-8-sig")
-        st.download_button(titulo,data=csv,file_name=ficheiro,mime="text/csv",key=key)
+def export(rows,filename,key,label="Exportar CSV"):
+    if not rows:return
+    st.download_button(label,pd.DataFrame(rows).to_csv(index=False).encode('utf-8-sig'),
+                       file_name=filename,mime='text/csv',key=key)
 
 
-def filtro_por_pap(lista, codigo):
-    return [row for row in lista if row.get("PAP")==codigo]
+def section(title,detail=None):
+    st.subheader(title)
+    if detail:st.caption(detail)
 
 
-autenticar()
-token=segredo("KOBO_TOKEN")
-base=segredo("KOBO_BASE_URL") or "https://kf.kobotoolbox.org"
-if not token:
-    st.error("Configura KOBO_TOKEN nas Secrets do Streamlit Cloud. Não o coloques no GitHub.")
-    st.stop()
-if not base.startswith("https://"):
-    st.error("KOBO_BASE_URL tem de começar por https://.")
-    st.stop()
+def panel_intro(title,subtitle):
+    st.markdown('<div class="pcn-hero"><h2>'+title+'</h2><p>'+subtitle+'</p></div>',unsafe_allow_html=True)
 
-with st.sidebar:
-    st.title("PCN · Seguimento")
-    st.caption("PAP · compensações · pagamentos · reclamações")
-    if st.button("Atualizar dados Kobo", use_container_width=True):
-        st.session_state.pop("pacote",None)
-        st.session_state.pop("carregado_em",None)
-        st.rerun()
-    if st.button("Terminar sessão", use_container_width=True):
-        for k in ("autenticado","perfil","pacote","carregado_em"):
-            st.session_state.pop(k,None)
-        st.rerun()
-    st.divider()
-    st.caption("Origem: API KoboToolbox v2. Sem carregamento de Excel/ZIP ou gravação de bases de dados no repositório.")
 
-# Dados privados são mantidos somente na sessão do utilizador; nunca em st.cache_data.
-if "pacote" not in st.session_state or time.monotonic()-st.session_state.get("carregado_em",0)>300:
-    with st.spinner("A consultar as cinco fontes Kobo…"):
+def get_data(base,token):
+    with st.spinner("A sincronizar dados de cinco formulários Kobo..."):
         fontes,estados=carregar(base,token)
-        resultado=consolidar(fontes)
+        data=consolidar(fontes)
         try:
-            previstos,estado_media=ler_csv_media(base,token,FORMULARIOS["pagamentos_recentes"][1])
-        except KoboError as exc:
-            previstos,estado_media=[],"Erro na lista de recibos: "+str(exc)
-        resultado=enriquecer_previsoes(resultado,previstos)
-        st.session_state["pacote"]={"resultado":resultado,"estados":estados,"estado_media":estado_media,
-                                    "instante":datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC")}
-        st.session_state["carregado_em"]=time.monotonic()
+            previstos,estado=ler_csv_media(base,token,FORMULARIOS['pagamentos_recentes'][1])
+        except (KoboError,Exception) as e:
+            # A falha de uma lista externa não impede as restantes áreas de funcionar.
+            previstos=[];estado=f"Indisponível: {type(e).__name__}. Verificar anexo e servidor."
+        data=enriquecer_previsoes(data,previstos)
+        consolidado=construir_indice(data)
+        consolidado=incluir_identidades_das_listas(data,consolidado)
+        fichas=resumo_por_pessoa(data,consolidado)
+        return {'raw':data,'previstos':consolidado,'fichas':fichas,'estado':estados,'media':estado,
+                'atualizado':datetime.now(timezone.utc).strftime('%d/%m/%Y, %H:%M UTC')}
 
-pack=st.session_state["pacote"]
-r=pack["resultado"]
-consulta = st.session_state.get("perfil")=="consulta"
-erros=[e for e in pack["estados"] if e["Estado"] != "Ligado"]
-st.title("Sistema Integrado de Seguimento — PCN")
-st.caption("Atualização: " + pack["instante"] + " · Consulta por API · Valores em FCFA")
-if erros:
-    st.error(f"Atenção: {len(erros)} de 5 fontes Kobo não foram carregadas. Indicadores e totais são PARCIAIS. Consulta «Estado das ligações».")
-else:
-    st.success("As cinco fontes Kobo responderam. A correspondência entre PAP continua sujeita a revisão dos casos ambíguos.", icon="✅")
 
-if consulta:
-    st.subheader("Indicadores agregados — consulta")
-    st.caption("Acesso restrito a totais agregados; dados pessoais e exportações não são apresentados.")
-    ss=r["stats"]
-    c1,c2,c3=st.columns(3)
-    c1.metric("Identidades operacionais provisórias",ss["pap"])
-    c2.metric("Registos de pagamento liquidados",ss["pagamentos_positivos"])
-    c3.metric("Total registado como pago",fcfa(ss["pago"]))
-    c1,c2,c3=st.columns(3)
-    c1.metric("Reclamações",ss["reclamacoes"])
-    c2.metric("Tratamentos",ss["tratamentos"])
-    c3.metric("Referências previstas",ss.get("referencias_previstas",0))
-    st.caption("Pagamentos históricos não são descontados automaticamente dos valores previstos de 2026. Indicadores provisórios em caso de falha nas ligações Kobo.")
+login()
+token=secret('KOBO_TOKEN')
+base=secret('KOBO_BASE_URL','https://kf.kobotoolbox.org') or 'https://kf.kobotoolbox.org'
+if not token:
+    st.error('Configura KOBO_TOKEN nas Secrets. Nunca coloques o token no GitHub.')
+    st.stop()
+if not base.startswith('https://'):
+    st.error('KOBO_BASE_URL deve começar por https://.')
     st.stop()
 
-abas=st.tabs(["Visão geral", "Ficha individual do PAP", "Pagamentos", "Bens e compensações", "Reclamações", "Qualidade dos dados", "Ligações Kobo"])
+role=st.session_state.get('role','gestao')
+viewer=role=='consulta'
+with st.sidebar:
+    st.markdown('## PCN · Seguimento')
+    st.caption('Compensações · PAP · Reclamações')
+    st.divider()
+    opcoes=['Visão geral'] if viewer else [
+        'Visão geral','Ficha individual do PAP','Bens e compensações','Pagamentos e vagas',
+        'Reclamações e tratamentos','Qualidade e duplicações','Ligações Kobo']
+    pagina=st.radio('Navegação',opcoes,label_visibility='collapsed')
+    st.divider()
+    st.caption('Origem das obrigações: PCN e PRAE')
+    st.caption('Entidade pagadora: PCN')
+    if st.button('↻  Sincronizar Kobo',use_container_width=True):
+        st.session_state.pop('pcn_data',None)
+        st.session_state.pop('pcn_at',None)
+        st.rerun()
+    if st.button('Terminar sessão',use_container_width=True):
+        for k in ('logged','role','pcn_data','pcn_at'):st.session_state.pop(k,None)
+        st.rerun()
 
-with abas[0]:
-    s=r["stats"]
+# Só os dados da própria sessão. Uma nova sessão consulta novamente o Kobo.
+if 'pcn_data' not in st.session_state or time.monotonic()-st.session_state.get('pcn_at',0)>300:
+    try:
+        st.session_state['pcn_data']=get_data(base,token)
+        st.session_state['pcn_at']=time.monotonic()
+    except Exception as exc:
+        st.error('Falha ao preparar a informação do Kobo. Verifica a página de logs do Streamlit.')
+        st.exception(exc)
+        st.stop()
+
+p=st.session_state['pcn_data']; r=p['raw']; s=r['stats']
+prev=p['previstos']; fichas=p['fichas']; pagos=r['pagamentos']; bens=r['bens']
+status=p['estado']; falhas=[x for x in status if x.get('Estado')!='Ligado']
+
+st.markdown('<div class="pcn-kicker">PCN / PRAE · Sistema de seguimento V6</div>',unsafe_allow_html=True)
+if falhas:
+    st.warning(f"{len(falhas)} de 5 ligações Kobo indisponíveis. Alguns indicadores são parciais; consulta 'Ligações Kobo'.")
+
+if pagina=='Visão geral':
+    panel_intro('Painel de gestão das compensações','Visão consolidada dos beneficiários, bens afetados, pagamentos e reclamações. Atualização: '+p['atualizado'])
     a,b,c,d=st.columns(4)
-    a.metric("Identidades operacionais",str(s["pap"]))
-    b.metric("Sem atualização PAR",str(s["pap_sem_par"]))
-    c.metric("Pagamentos liquidados",str(s["pagamentos_positivos"]))
-    d.metric("Montante pago registado",fcfa(s["pago"]))
-    a,b,c=st.columns(3)
-    a.metric("Bens no PAR",str(s["bens"]))
-    b.metric("Reclamações",str(s["reclamacoes"]))
-    c.metric("Tratamentos",str(s["tratamentos"]))
-    if r.get("previsoes"):
-        st.metric("Previsto nas listas de recibos (não deduzido)",fcfa(s.get("total_previsto",0)))
-        contagem=pd.DataFrame(r["previsoes"]).groupby(["Origem","Categoria"],dropna=False)["Previsto (FCFA)"].sum()
-        st.bar_chart(contagem, horizontal=True)
-    st.info("Uma submissão não é necessariamente um PAP distinto. O registo do pagamento com montante positivo equivale a compensação liquidada. A vaga do formulário histórico não é inferida automaticamente.")
-    st.markdown("**PAP presentes no sistema**")
-    dataframe([{k:v for k,v in row.items() if k != "Observações"} for row in r["pessoas"]],height=320)
+    a.metric('Identidades operacionais',f"{s.get('pap',0):,}".replace(',',' '))
+    b.metric('Pagamentos registados',s.get('pagamentos_positivos',0))
+    c.metric('Valor liquidado no Kobo',money(s.get('pago',0)))
+    d.metric('Reclamações recebidas',s.get('reclamacoes',0))
+    a,b,c,d=st.columns(4)
+    a.metric('Bens do PAR atualizado',s.get('bens',0))
+    b.metric('Referências previstas',s.get('referencias_previstas',0))
+    c.metric('Montante previsto nas listas',money(s.get('total_previsto',0)))
+    d.metric('PAP sem confirmação PAR',s.get('pap_sem_par',0))
+    st.caption('Os valores previstos não são um saldo por pagar. Pagamentos positivos registados no Kobo são considerados liquidados, mas só são associados a uma obrigação quando existir correspondência demonstrável.')
+    st.divider()
+    left,right=st.columns([1.15,1])
+    with left:
+        section('Compensações por origem e categoria','Valores previstos nas listas de recibos')
+        if prev:
+            d=pd.DataFrame(prev)
+            grouped=d.groupby(['Origem','Categoria'],dropna=False)['Previsto (FCFA)'].sum().reset_index()
+            fig=px.bar(grouped,x='Categoria',y='Previsto (FCFA)',color='Origem',barmode='group',
+                       labels={'Previsto (FCFA)':'FCFA'},color_discrete_sequence=['#225e79','#cc9a4f'])
+            fig.update_layout(margin=dict(l=0,r=0,t=5,b=15),legend_title_text='',height=330,plot_bgcolor='white')
+            st.plotly_chart(fig,use_container_width=True)
+        else: st.info('Lista prevista ainda não disponível em Media Kobo.')
+    with right:
+        section('Histórico de pagamentos','Submissões dos formulários anterior e recente')
+        if pagos:
+            grouped=pd.DataFrame(pagos).groupby('Fonte',dropna=False)['Montante (FCFA)'].sum().reset_index()
+            fig=px.bar(grouped,x='Fonte',y='Montante (FCFA)',text_auto='.2s',
+                       labels={'Montante (FCFA)':'FCFA'},color_discrete_sequence=['#225e79'])
+            fig.update_layout(margin=dict(l=0,r=0,t=5,b=15),height=330,plot_bgcolor='white')
+            st.plotly_chart(fig,use_container_width=True)
+        else: st.info('Sem pagamentos acessíveis nos formulários Kobo.')
+    reclam=estado_reclamacoes(r)
+    st.divider()
+    section('Reclamações e tratamento')
+    x,y,z=st.columns(3)
+    x.metric('Reclamações com tratamento',reclam['com_tratamento'])
+    y.metric('Sem tratamento identificado',reclam['sem_tratamento'])
+    z.metric('Tratamentos sem reclamação ligada',reclam['tratamentos_orfaos'])
+    if not viewer:
+        section('Últimos registos de pagamento','Não equivale a pagamentos distintos por PAP')
+        recent=sorted(pagos,key=lambda x:str(x.get('Data') or ''),reverse=True)[:25]
+        table(recent,height=260)
 
-with abas[1]:
-    pessoas=r["pessoas"]
-    if not pessoas:
-        st.warning("Nenhum PAP encontrado nas fontes de identificação e pagamentos disponíveis.")
+elif pagina=='Ficha individual do PAP':
+    panel_intro('Ficha individual do PAP','Uma pessoa, vários bens, várias compensações e vários pagamentos — sem apagar os registos originais.')
+    if not fichas:st.warning('Ainda não há identidades carregadas.')
     else:
-        q=st.text_input("Pesquisar nome, ID, documento, telefone ou código PAP",key="pesq_pap")
-        resultados=[p for p in pessoas if not q or any(q.casefold() in str(p.get(k,"")).casefold()
-                       for k in ("ID","Nome","Documento","Telefone","Código PAP"))]
-        st.caption(f"{len(resultados)} identidade(s) encontrada(s). Correspondências duvidosas não são fundidas automaticamente.")
-        if resultados:
-            mapa={p["ID"]:p for p in resultados}
-            ident=st.selectbox("Selecionar ficha",options=list(mapa),
-                              format_func=lambda k:f"{mapa[k]['Nome']} · {k} · {mapa[k]['PAR']}")
-            p=mapa[ident]
-            st.subheader(p["Nome"])
-            info={k:v for k,v in p.items() if k!="Observações"}
-            c1,c2,c3=st.columns(3)
-            for c,k in ((c1,"ID"),(c2,"Código PAP"),(c3,"PAR")):
-                c.text_input(k, value=str(info.get(k,"")),disabled=True)
-            c1,c2,c3=st.columns(3)
-            for c,k in ((c1,"Documento"),(c2,"Telefone"),(c3,"Localidade")):
-                c.text_input(k,value=str(info.get(k,"")),disabled=True)
-            bp=filtro_por_pap(r["bens"],ident)
-            pp=filtro_por_pap(r["pagamentos"],ident)
-            previsto=[]
-            st.markdown("**Bens afetados**")
-            dataframe(bp,height=230)
-            st.markdown("**Pagamentos registados (liquidados quando positivos)**")
-            dataframe(pp,height=230)
-            st.metric("Total recebido registado",fcfa(sum(x["Montante (FCFA)"] for x in pp if x["Montante (FCFA)"] and x["Montante (FCFA)"]>0)))
-            st.caption("Sem valor global de saldo: não é seguro subtrair pagamentos históricos de avaliações de bens não conciliadas por obrigação.")
-            st.markdown("**Referências de origem**")
-            st.code("\n".join(p["Observações"]),language="text")
-            st.caption("As reclamações são pesquisáveis pelo seu ID. Não são ligadas ao PAP apenas por coincidência de nome do reclamante.")
+        query=st.text_input('Pesquisar pelo nome, ID, código do PAP, documento, telefone ou localidade',placeholder='Introduz um nome ou código...')
+        filtro=st.selectbox('Situação da confirmação',['Todos','Atualizado','Sem atualização PAR'])
+        candidatos=[x for x in fichas if (filtro=='Todos' or x.get('PAR')==filtro)]
+        if query:
+            q=nome(query)
+            candidatos=[x for x in candidatos if q in nome(' '.join(str(x.get(k,'')) for k in ('Nome','ID','Código PAP','Documento','Telefone','Localidade')))]
+        st.caption(f'{len(candidatos)} identidade(s) encontradas. IDs operacionais provisórios; não são identificadores definitivos de cadastro.')
+        if candidatos:
+            opcoes={x['ID']:x for x in candidatos}
+            chosen=st.selectbox('Selecionar PAP',list(opcoes),format_func=lambda x:f"{opcoes[x]['Nome']}  ·  {opcoes[x].get('Código PAP','')}  ·  {x}")
+            row=opcoes[chosen]
+            st.subheader(row.get('Nome','(sem nome)'))
+            st.caption(f"ID operativo {chosen} · {row.get('PAR','')} · {row.get('Registos fonte',0)} referência(s) nas fontes")
+            c1,c2,c3,c4=st.columns(4)
+            c1.metric('Bens no PAR',row['N.º bens PAR'])
+            c2.metric('Pagamentos registados',row['N.º pagamentos'])
+            c3.metric('Valor recebido',money(row['Liquidado registado (FCFA)']))
+            c4.metric('Compensações previstas associadas',row['Referências financeiras associadas'])
+            with st.container(border=True):
+                st.markdown('**Identificação**')
+                st.write({'Código histórico':row.get('Código PAP') or '—','Documento':row.get('Documento') or '—',
+                          'Telefone':row.get('Telefone') or '—','Região':row.get('Região') or '—',
+                          'Sector':row.get('Sector') or '—','Localidade':row.get('Localidade') or '—'})
+            tabs=st.tabs(['Bens afetados','Compensações previstas','Pagamentos recebidos','Referências da identidade'])
+            with tabs[0]:table([x for x in bens if x.get('PAP')==chosen],height=330)
+            with tabs[1]:
+                rows=[x for x in prev if x.get('PAP associado')==chosen]
+                table(rows,height=330)
+                if not rows:st.caption('A ausência de correspondência não significa ausência de direito. Novas listas podem ainda não estar associadas ao PAP confirmado.')
+            with tabs[2]:
+                rows=[x for x in pagos if x.get('PAP')==chosen]
+                table(rows,height=330)
+                st.caption('Só são somados a esta ficha os pagamentos cuja identidade foi associada de forma suficientemente forte.')
+            with tabs[3]:
+                source=next((x for x in r['pessoas'] if x['ID']==chosen),{})
+                for ref in source.get('Observações',[]):st.code(ref)
+                st.caption('Reclamações sem identificador comum não são associadas apenas pela coincidência do nome.')
 
-with abas[2]:
-    df=r["pagamentos"]
-    c1,c2=st.columns(2)
-    tipo=c1.selectbox("Origem do pagamento",["Todas","Pagamento histórico","Pagamento recente"])
-    vaga=c2.selectbox("Situação do montante",["Todos","Liquidado","Montante a verificar"])
-    vis=[x for x in df if (tipo=="Todas" or x["Fonte"]==tipo) and (vaga=="Todos" or x["Liquidação"]==vaga)]
-    st.metric("Total de pagamentos filtrados",fcfa(sum(x["Montante (FCFA)"] for x in vis if x["Montante (FCFA)"] and x["Montante (FCFA)"]>0)))
-    dataframe(vis,height=440)
-    baixar(vis,"Exportar pagamentos (CSV)","PCN_pagamentos.csv","exp_pag")
-    st.caption("Cada submissão distinta é um pagamento, mesmo que a mesma pessoa apareça várias vezes. Apenas IDs técnicos repetidos na mesma fonte são deduplicados.")
+elif pagina=='Bens e compensações':
+    panel_intro('Bens afetados e compensações','Inventário do PAR confirmado e reavaliações recentes são fontes distintas.')
+    tab_b,tab_p=st.tabs(['Inventário de bens','Lista financeira prevista'])
+    with tab_b:
+        st.metric('Linhas de bens registadas',len(bens))
+        tipos=sorted(set(str(x.get('Tipo') or '') for x in bens if x.get('Tipo')))
+        chosen=st.multiselect('Tipo de bem',tipos,default=[])
+        rows=[x for x in bens if not chosen or x.get('Tipo') in chosen]
+        table(rows,height=440)
+        export(rows,'PCN_bens_par.csv','export_bens')
+    with tab_p:
+        if prev:
+            a,b,c=st.columns(3)
+            projeto=a.selectbox('Origem da compensação',['Todas']+sorted(set(str(x.get('Origem') or '') for x in prev)))
+            categoria=b.selectbox('Categoria',['Todas']+sorted(set(str(x.get('Categoria') or '') for x in prev)))
+            estado=c.selectbox('Associação',['Todas']+sorted(set(str(x.get('Estado associação') or '') for x in prev)))
+            rows=[x for x in prev if (projeto=='Todas' or x.get('Origem')==projeto) and (categoria=='Todas' or x.get('Categoria')==categoria) and (estado=='Todas' or x.get('Estado associação')==estado)]
+            a,b,c=st.columns(3)
+            a.metric('Referências',len(rows))
+            b.metric('Previsto nas referências',money(sum(x.get('Previsto (FCFA)') or 0 for x in rows)))
+            c.metric('Com PAP associado',sum(bool(x.get('PAP associado')) for x in rows))
+            table(rows,height=450)
+            export(rows,'PCN_compensacoes_previstas.csv','export_prev')
+        else:st.warning('A lista de recibos da Media Kobo ainda não foi obtida. O inventário PAR continua disponível.')
 
-with abas[3]:
-    st.subheader("Compensações previstas — listas da Media Kobo")
-    st.caption("A lista de recibos representa montantes previstos; a confirmação de pagamento é feita nas submissões Kobo. Não há dedução automática do histórico sem prova da mesma obrigação.")
-    dataframe(r.get("previsoes",[]),height=340)
-    baixar(r.get("previsoes",[]),"Exportar lista prevista (CSV)","PCN_compensacoes_previstas.csv","exp_prev")
-    st.subheader("Inventário de bens afetados no PAR")
-    dataframe(r["bens"],height=440)
-    baixar(r["bens"],"Exportar inventário (CSV)","PCN_bens.csv","exp_bens")
-    st.warning("A atualização do PAR pode estar incompleta: os novos PAP e os seus bens podem constar apenas de outras listas ainda não integradas. Não considerar ausência de bens como prova de inexistência de direito.")
+elif pagina=='Pagamentos e vagas':
+    panel_intro('Pagamentos e vagas','Registos Kobo com montante positivo são tratados como compensações liquidadas.')
+    a,b,c=st.columns(3)
+    a.metric('Operações positivas',s.get('pagamentos_positivos',0))
+    b.metric('Montante liquidado registado',money(s.get('pago',0)))
+    c.metric('Pagamentos com vaga explícita',sum(x.get('Vaga') not in ('','Por identificar',None) for x in pagos))
+    c1,c2,c3=st.columns(3)
+    source=c1.selectbox('Formulário de origem',['Todos']+sorted(set(x.get('Fonte') for x in pagos)))
+    vag=c2.selectbox('Vaga',['Todas']+sorted(set(str(x.get('Vaga') or 'Por identificar') for x in pagos)))
+    estat=c3.selectbox('Liquidação',['Todos','Liquidado','Montante a verificar'])
+    rows=[x for x in pagos if (source=='Todos' or x.get('Fonte')==source) and (vag=='Todas' or str(x.get('Vaga'))==vag) and (estat=='Todos' or x.get('Liquidação')==estat)]
+    st.metric('Valor filtrado',money(sum(x.get('Montante (FCFA)') or 0 for x in rows if (x.get('Montante (FCFA)') or 0)>0)))
+    table(rows,height=490)
+    export(rows,'PCN_pagamentos.csv','export_pay')
+    st.info('O formulário histórico foi utilizado em vários momentos. Não se atribui automaticamente a 1.ª vaga aos seus pagamentos. Vários pagamentos ao mesmo PAP podem ser legítimos.')
 
-with abas[4]:
-    st.markdown("**Registo de reclamações e estado do tratamento**")
-    dataframe(r["reclamacoes"],height=400)
-    st.markdown("**Histórico de tratamentos**")
-    dataframe(r["tratamentos"],height=300)
-    st.caption("Categorias sensíveis/confidenciais são ocultadas. Os tratamentos são conciliados pelo ID da reclamação.")
+elif pagina=='Reclamações e tratamentos':
+    panel_intro('Reclamações e respetivo tratamento','Ligações pelo código da reclamação; registos sensíveis protegidos.')
+    ss=estado_reclamacoes(r)
+    a,b,c,d=st.columns(4)
+    a.metric('Reclamações',ss['registadas'])
+    b.metric('Com seguimento',ss['com_tratamento'])
+    c.metric('Sem tratamento identificado',ss['sem_tratamento'])
+    d.metric('Tratamentos sem ligação',ss['tratamentos_orfaos'])
+    codigo=st.text_input('Pesquisar pelo código da reclamação ou localização')
+    rr=[x for x in r['reclamacoes'] if not codigo or codigo.casefold() in ' '.join(str(x.get(k,'')) for k in ('ID reclamação','Região','Sector','Localidade')).casefold()]
+    table(rr,height=360)
+    if rr:
+        ids=sorted(set(str(x.get('ID reclamação') or '') for x in rr if x.get('ID reclamação')))
+        if ids:
+            escolhido=st.selectbox('Consultar histórico de tratamento',ids)
+            tratamento=[x for x in r['tratamentos'] if str(x.get('ID reclamação') or '')==escolhido]
+            section('Etapas de tratamento — '+escolhido)
+            table(tratamento,height=275)
+    st.caption('Uma reclamação pode ter vários tratamentos. Uma reclamação sem tratamento identificado pode estar pendente de sincronização ou não ter sido acompanhada neste formulário.')
 
-with abas[5]:
-    st.metric("Pares para verificar (nome coincidente)",str(len(r["duplicados"])))
-    dataframe(r["duplicados"],height=300)
-    st.markdown("**Outras pendências**")
-    dataframe(r["pendencias"],height=200)
-    st.markdown("**IDs técnicos repetidos**")
-    dataframe(r["duplicados_submissoes"],height=160)
-    baixar(r["duplicados"],"Exportar correspondências a confirmar", "PCN_identidades_a_confirmar.csv","exp_conf")
-    st.info("Uma coincidência de nome é apenas um alerta, não uma prova de identidade. Para confirmar, confrontar documentos, contactos, códigos e registos originais.")
+elif pagina=='Qualidade e duplicações':
+    panel_intro('Qualidade dos dados','Revisão concentrada nos conflitos, sem eliminar registos nem juntar pessoas apenas por nomes iguais.')
+    a,b,c,d=st.columns(4)
+    a.metric('Pares suspeitos',len(r.get('duplicados',[])))
+    b.metric('PAP sem atualização PAR',s.get('pap_sem_par',0))
+    c.metric('Pendências de dados',len(r.get('pendencias',[])))
+    d.metric('Códigos repetidos na lista',len(r.get('repetidos_lista',[])))
+    t1,t2,t3,t4=st.tabs(['Identidades','Pendências','Submissões repetidas','Códigos dos recibos'])
+    with t1:
+        table(r.get('duplicados',[]),height=410)
+        export(r.get('duplicados',[]),'PCN_possiveis_duplicados.csv','export_dup')
+    with t2:table(r.get('pendencias',[]),height=380)
+    with t3:table(r.get('duplicados_submissoes',[]),height=380)
+    with t4:table(r.get('repetidos_lista',[]),height=380)
+    st.warning('Um possível duplicado não deve ser fundido só pelo nome. Rever documento, telefone, códigos antigos e natureza dos bens antes de confirmar a identidade.')
 
-with abas[6]:
-    st.markdown("**Estado das ligações Kobo**")
-    dataframe(pack["estados"],height=310)
-    st.caption("Servidor: "+base+" · A consulta respeita a paginação da API. Token guardado somente nas Secrets.")
-    st.info("Lista de compensações (Media Kobo): "+pack.get("estado_media","não consultada"))
-    st.markdown("**Formulários configurados**")
-    dataframe([{"Fonte":label,"UID":uid} for label,uid in FORMULARIOS.values()],height=220)
-    st.info("A lista de recibos é lida pela API de Media do formulário recente, se o ficheiro 'lista_pagamentos_vaga2.csv' estiver anexado com esse nome. A atualização de submissões e da lista é independente.")
+elif pagina=='Ligações Kobo':
+    panel_intro('Fontes Kobo e sincronização','Diagnóstico de acesso aos cinco formulários e ao CSV de compensações previsto.')
+    table(status,height=280)
+    st.markdown('**Lista de compensações anexada ao formulário recente**')
+    st.info(p['media'])
+    st.caption('Servidor configurado: '+base)
+    st.caption('A chave KOBO_TOKEN está nas Secrets e não é apresentada na interface.')
+    form=[{'Fonte':label,'UID':uid} for label,uid in FORMULARIOS.values()]
+    table(form,height=270)
+    st.info('Os dados são consultados por API. Não é necessário publicar Excel ou dados dos PAP no GitHub. O carregamento é atualizado a cada cinco minutos ou através do comando Sincronizar Kobo.')
 
 st.divider()
-st.caption("Versão Web limpa · Uso interno PCN · Sem dados pessoais no GitHub · Reconciliação operacional sujeita a validação")
+st.caption('PCN/PRAE · V6 integral reconstruída · Apenas para uso interno · Os IDs calculados em sessão são provisórios e requerem registo mestre persistente para serem definitivos.')

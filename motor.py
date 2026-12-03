@@ -85,7 +85,9 @@ def observacao(rec: dict, fonte: str, i: int) -> dict:
         name = procurar(rec, "Nome completo do PAP", "nome_pap", "Lista PAP de localidade", "nome")
         doc = procurar(rec, "Numero do documento", "n_doc", "ndoc")
         phone = procurar(rec, "Telefone", "contato_pap", "contacto", "contacto_pap")
-        pap = procurar(rec, "idpap", "id_pap", "codigo_pap")
+        pap = procurar(rec, "idpap", "id_pap", "codigo_pap", "Lista PAP de *${localidade}*", "Selecione o PAP ")
+        # A opção "novo_..." identifica a operação de criação, não uma identidade.
+        if norm(pap).startswith("novo_"): pap = ""
     else:
         name = procurar(rec, "nomePAP", "nome_pap", "nome", "Nome completo do PAP")
         doc = procurar(rec, "ndoc", "n_doc", "referencia_id", "Numero do documento")
