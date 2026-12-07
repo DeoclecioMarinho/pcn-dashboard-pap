@@ -1,7 +1,8 @@
 .streamlit/secrets.toml
 .env
 __pycache__/
-*.pyc
+*.sqlite
+*.db
 *.xlsx
 *.csv
-*.xls
+!scripts/modelo_decisoes.csv

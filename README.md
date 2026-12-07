@@ -1,50 +1,68 @@
-# PCN — Portal público de compensações (V6.4)
+# PCN — V7 | Cadastro e pagamentos consolidados
 
-Atualização à V6.3: reconciliação de obrigações, pagamentos e bens; páginas de consulta mais orientadas para decisões, preservando o painel de reclamações.
+Esta versão **substitui a abordagem de ligar tabelas diretamente no dashboard** por um motor separado de reconciliação. Os cinco formulários Kobo continuam a ser consultados pela API, sem alteração ou importação das submissões originais. O ZIP não contém dados pessoais, tokens ou bases privadas.
 
-## Instalação na Streamlit Community Cloud
-1. Fazer backup do repositório `pcn-dashboard-pap`.
-2. Extrair este ZIP e colocar `app.py`, `requirements.txt` e `.gitignore` **na raiz** do repositório; substituir `app.py` e `requirements.txt` anteriores no mesmo commit.
-3. Manter os Secrets existentes: `KOBO_TOKEN`, `KOBO_BASE_URL` (servidor real do formulário). A aplicação não pede palavra-passe pública.
-4. Fazer commit e reiniciar a aplicação. Pode usar «Sincronizar Kobo» no menu lateral.
-5. Na página «Fontes e atualização», verificar se os cinco formulários aparecem como ligados; os valores de referência históricos fornecidos pela coordenação são 234, 297, 110, 145 e 81. Se o Kobo tiver mais respostas, a diferença pode ser normal.
+## Ficheiros para GitHub
 
-## Formulários
-- Atualização do PAR: `aoVP6hNo7AVnZHfn4wfRXi`
-- Pagamentos históricos: `aT8W7Hx5DMt89PLPv5Tjqp`
-- Pagamentos recentes: `agy224ftGKYtHtwxx6VMUe`
-- Reclamações: `aZY9JySfeYVp6t8GuwKrok`
-- Tratamentos: `aR6oJHJxqMy4wTBL58Jb9f`
+**Opção recomendada:** subir `app.py` e `requirements.txt` à raiz, e manter os restantes ficheiros de código e testes incluídos. `app.py` incorpora o motor e **não precisa de importar `kobo_api.py`, `motor.py` ou `pcn_modelo.py`**, para evitar os problemas de importação que já ocorreram. Os módulos separados são mantidos para auditoria e testes, mas não são necessários ao arranque do portal.
 
-## Configuração opcional das vagas oficiais
-Nas Secrets da aplicação, depois de confirmar com a UGP os intervalos de pagamento, pode adicionar:
+Configurar em Streamlit Secrets:
 
 ```toml
-[[VAGAS_PAGAMENTO]]
-nome = "1.ª vaga"
-inicio = "AAAA-MM-DD"
-fim = "AAAA-MM-DD"
+KOBO_BASE_URL = "https://kf.kobotoolbox.org" # adaptar ao servidor REAL dos formulários
+KOBO_TOKEN = "INSERIR_NAS_SECRETS_E_NUNCA_NO_GITHUB"
 
-[[VAGAS_PAGAMENTO]]
-nome = "2.ª vaga"
-inicio = "AAAA-MM-DD"
-fim = "AAAA-MM-DD"
+# OPCIONAL — ligação só de leitura para decisões de identidade aprovadas
+# PCN_DATABASE_READ_URL = "postgresql://..."
+
+# OPCIONAL — vagas oficiais, quando os períodos forem validados pela UGP
+# [[VAGAS_PAGAMENTO]]
+# nome = "1.ª vaga"
+# inicio = "2025-09-01"
+# fim = "2025-10-01"
 ```
 
-Substituir as datas de exemplo por datas reais (não são intervalos válidos prontos a utilizar). Sem configuração, os períodos cronológicos são apresentados «por validar» e não são classificados automaticamente como vagas oficiais.
+Não acrescentar datas fictícias como vagas oficiais. Se não houver períodos validados, os pagamentos sem indicação explícita permanecem «Por identificar». A aplicação mostra períodos cronológicos para revisão.
 
-## Regras operacionais
-- Universo de PAP: união de identidades encontradas na atualização, nos pagamentos de **ambos** os formulários e na lista de compensações. Identidades não confirmadas podem estar sobrecontadas; não considerar como cadastro definitivo sem auditoria.
-- Pagamentos positivos são considerados liquidados, e uma pessoa pode receber em várias operações.
-- Recibo e código de PAP são referências distintas. Não atribuir pagamento a bem específico sem prova da obrigação.
-- Um mesmo código de recibo pode ter **várias componentes**: não eliminar componentes apenas por terem o mesmo código; evitar repetir montante pago por várias componentes.
-- Subsistência e rendimentos são componentes de compensação, não bens físicos; uma linha de inventário PAR pode representar várias unidades.
-- Na página inicial, filtros de origem, categoria e localização podem deixar pagamentos históricos «sem classificação» de fora da seleção. O total global permanece disponível na página de pagamentos.
-- Reclamações reservadas ficam apenas nos totais agregados; não publicar textos livres nem contactos/documentos.
-- A fonte de valores previstos é um CSV alojado na Media do formulário de pagamentos recentes: `lista_pagamentos_vaga2.csv`. A app não contém bases pessoais nem publica o token.
+## Consolidação
 
-## Testes
-Executados testes sobre CSV históricos de 234 submissões PAR, 297 submissões de pagamentos antigos e 378 referências previstas, além de testes sintéticos para código de recibo repetido, valores, filtro e vaga. O formulário recente, atualmente com 110 submissões, **não foi consultado ao vivo nesta sessão**. Validar as cinco fontes em produção antes de usar os indicadores em documentos oficiais.
+1. A atualização PAR identifica PAP; 234 submissões não significam 234 pessoas distintas.
+2. Ambos os formulários de pagamento alimentam uma tabela única de operações: um PAP pode ter várias operações.
+3. A lista da secção Media do formulário recente `lista_pagamentos_vaga2.csv` alimenta as componentes de compensação. A origem é PCN ou PRAE e o pagador é PCN.
+4. O universo de PAP é a união de identidades únicas da atualização, de ambos os formulários de pagamento e das listas recentes.
+5. Os bens do roster PAR são **entradas de inventário**. Quantidade física só é computada quando o campo quantidade estiver efetivamente preenchido.
+6. Subsistência e aluguer são **componentes financeiras**, não bens físicos.
+7. Pagamento positivo em Kobo é liquidado. Não deduzir automaticamente de obrigações previstas sem correspondência inequívoca. A aplicação não publica «saldo por pagar» ainda não validado.
+8. Reclamações são ligadas aos tratamentos por código interno mas exibidas apenas por temas, situações e totais; casos sensíveis são agregados.
 
-## Limitações
-Esta versão não grava decisões manuais de identidade nem substitui uma base mestre persistente privada. Por isso, o número operacional de PAP e a atribuição financeira por bem ainda requerem validação. O site não modifica submissões Kobo.
+## Identidade mestre persistente — opcional, mas recomendado
+
+O Streamlit Community Cloud não deve ser considerado armazenamento permanente. Para guardar decisões validadas, usar **PostgreSQL privado externo**, sem credenciais de escrita no portal público.
+
+Criar tabela `pcn_identidades_validadas` com `pcn_persistencia.SQL_SCHEMA` e criar uma credencial com permissões **apenas de SELECT** para `PCN_DATABASE_READ_URL`.
+
+Cada decisão associa uma **referência imutável de submissão Kobo** (`ref_fonte`, como `par:<uuid>`) a um **ID mestre** escolhido e validado pela equipa (`PAPM-000001`, etc.). Não usar apenas nomes. Os registos não fundidos automaticamente continuam visíveis e contam como identidades provisórias até à validação.
+
+Para gravar decisões a partir de um ambiente privado, preencher `scripts/modelo_decisoes.csv` (colunas `ref_fonte,id_mestre,decisao_por,motivo`) e executar:
+
+```bash
+PCN_DATABASE_WRITE_URL='postgresql://...' python scripts/importar_decisoes.py decisoes.csv
+```
+
+O operador deve confirmar que as referências pertencem à mesma pessoa, e que não existem documentos contraditórios. Os conflitos são assinalados. **Nunca carregar o CSV com decisões e dados pessoais para o GitHub público.**
+
+## Filtros
+
+Os filtros de região, localidade, categoria e número de **entradas** de inventário selecionam o mesmo conjunto de PAP em todas as páginas; ao filtrar por bens, os pagamentos mostrados pertencem a esses PAP, não necessariamente apenas àquele bem. A origem PCN/PRAE é um atributo das componentes de compensação e **não deve ser imputada a pagamentos históricos sem uma associação financeira segura**. A vaga filtra pagamentos pela data oficial validada ou indicação expressa.
+
+## Diagnóstico e testes
+
+- Testes sintéticos: `python tests/test_modelo.py`
+- Teste histórico local (se existirem exportações na pasta `/mnt/data`): `python tests/test_historico.py`
+- O motor não foi autenticado no Kobo do utilizador nesta execução; os totais atuais devem ser verificados no Streamlit após a publicação.
+- A reconciliação automática sem decisões validadas **pode sobrecontar pessoas** (especialmente listas recentes sem referência PAR); os números não são cadastro final.
+- Os 290 bens do roster no Excel histórico estão numa folha separada e **não são reproduzidos pelo CSV de testes offline**. A leitura Kobo em JSON permite recuperar repeats aninhados se presentes nas submissões; confirmar essa estrutura no servidor real.
+
+## Limitação decisiva
+
+Esta entrega constrói a **camada consolidada e um dashboard funcional de verificação**, não um cadastro de PAP definitivo. Antes da publicação de taxas de cobertura ou saldos oficiais, validar duplicações, identificadores por fonte, importação de bens e associação financeira de cada obrigação. Para publicação de nomes, avaliações e valores de compensação é também necessária autorização institucional, e nunca devem ser mostrados contactos/documentos ou detalhes de reclamações sensíveis.
