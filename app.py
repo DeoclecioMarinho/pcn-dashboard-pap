@@ -317,13 +317,84 @@ def pagamentos_de(obs: dict) -> dict | None:
             "Vaga": (txt(procurar(obs["raw"],"vaga_pagamento", "vaga", "onda_pagamento", "fase_pagamento")) or "Por identificar"),
             "Bens/Componentes": txt(procurar(obs["raw"],"Tipos_de_ativos_compensados", "tipos_de_ativos", "tipo_de_compensacao")),
             "Meio": txt(procurar(obs["raw"],"Forma_de_pagamento", "forma_de_pagamento")),
-            "Código recibo": txt(procurar(obs["raw"],"codigo_recibo", "idpap", "id_pap", "codigo_pap", "numero_recibo")),
+            "Código recibo": txt(procurar(obs["raw"],"codigo_recibo", "numero_recibo", "referencia_recibo")),
+            "Código PAP pagamento": txt(procurar(obs["raw"], "idpap", "id_pap", "codigo_pap")),
             "Recibo": txt(procurar(obs["raw"],"foto_recibo", "numero_recibo", "referencia_recibo"))}
 
 
 def _id_reclamacao(rec:dict) -> str:
     return txt(procurar(rec, "id_reclamacao", "ID_Reclama_o_id_reclamacao", "numero_recla"))
 
+
+# Tabelas públicas de motivos/soluções: não expor textos livres com dados pessoais.
+MOTIVOS_SOCIAIS = {
+    'compensacao':'Compensação', 'reassentamento':'Reassentamento',
+    'conflitos':'Conflitos comunitários', 'trabalho':'Relações de trabalho',
+    'compensacao_valor_falta':'Compensação — valor em falta ou divergente',
+    'compensacao_bens_nao_reg':'Compensação — bens não registados',
+    'alteracao_nome_pap':'Correção do nome do PAP',
+    'outros':'Outros assuntos sociais', 'vbg':'Reservada',
+}
+MOTIVOS_AMBIENTAIS = {
+    'poluicao_agua':'Poluição da água', 'poluicao_ar':'Poluição do ar',
+    'ruido':'Ruído', 'terras_arvores':'Terrenos e árvores afetados',
+    'infraestruturas_afetadas':'Infraestruturas afetadas',
+    'perturbacoes_obras':'Perturbações das obras',
+    'seguranca_rodoviaria':'Segurança rodoviária e acidentes',
+    'residuos':'Resíduos ou derrames', 'fauna_flora':'Impacto na fauna e flora',
+    'outros':'Outros assuntos ambientais',
+}
+ACOES_PUBLICAS = {
+    'contacto_reclamante':'Contacto ao reclamante','visita_campo':'Visita de campo',
+    'reuniao_comunidade':'Reunião comunitária','correcao_obra':'Correção da obra',
+    'ajuste_compensacao':'Ajuste de compensação','atualizacao_registo':'Atualização do registo',
+    'encaminhamento':'Encaminhamento','outro':'Outra medida',
+}
+REMEDIACOES_PUBLICAS = {
+    'valor_pago':'Pagamento','bem_substituido':'Substituição de bem',
+    'correcao_infraestrutura':'Correção de infraestrutura','limpeza':'Limpeza',
+    'mitigacao_ruido_poeira':'Mitigação de ruído/poeira',
+    'sinalizacao_seguranca':'Sinalização de segurança', 'outro':'Outra remediação',
+}
+RESULTADOS_PUBLICOS = {
+    'resolvida':'Resolvida','parcialmente_resolvida':'Parcialmente resolvida',
+    'nao_procedente':'Não procedente','encaminhada':'Encaminhada',
+    'em_execucao':'Em execução','em_analise':'Em análise',
+    'recebida':'Recebida','arquivada':'Arquivada',
+}
+def _termos_multiplos(value, mapping):
+    raw=txt(value).replace(',', ' ')
+    return ', '.join(dict.fromkeys(mapping.get(norm(z), 'Outra medida') for z in raw.split() if z)) or 'Não especificada'
+
+def classificar_motivo(rec):
+    categoria=norm(procurar(rec,'categoria_principal'))
+    sub_social=norm(procurar(rec,'social_tipo'))
+    sub_ambiental=norm(procurar(rec,'ambiental_tipo'))
+    if 'social' in categoria and sub_social:
+        return MOTIVOS_SOCIAIS.get(sub_social,'Outros assuntos sociais'), 'Social'
+    if 'ambiental' in categoria and sub_ambiental:
+        return MOTIVOS_AMBIENTAIS.get(sub_ambiental,'Outros assuntos ambientais'), 'Ambiental'
+    if sub_social:return MOTIVOS_SOCIAIS.get(sub_social,'Outros assuntos sociais'), 'Social'
+    if sub_ambiental:return MOTIVOS_AMBIENTAIS.get(sub_ambiental,'Outros assuntos ambientais'), 'Ambiental'
+    if 'social' in categoria:return 'Assunto social não especificado','Social'
+    if 'ambiental' in categoria:return 'Assunto ambiental não especificado','Ambiental'
+    return 'Outro assunto / por classificar','Outro'
+
+def resultado_publico(trat):
+    # 'resultado' descreve a decisão; 'estado' acompanha o circuito e pode divergir.
+    outcome=norm(procurar(trat,'resultado'))
+    andamento=norm(procurar(trat,'estado'))
+    if outcome and outcome in RESULTADOS_PUBLICOS:
+        return RESULTADOS_PUBLICOS[outcome]
+    return RESULTADOS_PUBLICOS.get(andamento,'Em tratamento' if andamento else 'Com seguimento')
+
+def data_publica(value):
+    # Valores Excel e ISO do Kobo; preserva sem inventar datas.
+    try:
+        day=interpretar_data(value)
+        return day.isoformat() if day else ''
+    except (NameError,ValueError):
+        return txt(value)[:10]
 
 def consolidar(fontes: dict[str, list[dict]]) -> dict:
     obs=[]; documentos_duplicados=[]; raw_vistos=set(); ignorados=0
@@ -397,34 +468,58 @@ def consolidar(fontes: dict[str, list[dict]]) -> dict:
             pendentes.append({"Tipo":"Identidade ausente","Referência":first["ref"],"Detalhe":"Não foi possível identificar PAP nesta submissão"})
     # As reclamações não são presumidas reclamações do PAP só pelo nome do reclamante.
     complaints=[]; trat=[]
-    for i, r in enumerate(fontes.get("reclamacoes",[])):
+    for i, r in enumerate(fontes.get('reclamacoes',[])):
         if not isinstance(r,dict):continue
-        confid=norm(procurar(r,"confidencial")) in ("sim","yes","true","1")
-        category=txt(procurar(r,"categoria_principal"))
-        detalhes=" ".join(txt(procurar(r,x)) for x in ("social_tipo","ambiental_tipo","outro_tipo"))
-        privacy=confid or any(s in norm(category+" "+detalhes) for s in ("vbg", "violencia", "abuso", "exploracao_sexual", "assedio_sexual"))
-        complaints.append({"ID reclamação":_id_reclamacao(r),"Data":txt(procurar(r,"data_registo","_submission_time")),
-                           "Região":txt(procurar(r,"regiao")),"Sector":txt(procurar(r,"sector")),
-                           "Localidade":txt(procurar(r,"localidade")),
-                           "Categoria": "Reservada" if privacy else category,
-                           "Estado":"Registada", "Prioridade": "Reservada" if privacy else txt(procurar(r,"prioridade_nivel")),
-                           "Privacidade": "Reservada" if privacy else "Normal",
-                           "Referência":referencia(r,"reclamacoes",i)})
-    for i,r in enumerate(fontes.get("tratamentos",[])):
+        category=txt(procurar(r,'categoria_principal'))
+        sub=txt(procurar(r,'social_tipo'))+' '+txt(procurar(r,'ambiental_tipo'))
+        detalhe=txt(procurar(r,'descricao_livre'))
+        confid=norm(procurar(r,'confidencial')) in ('sim','yes','true','1')
+        privacy=confid or any(s in norm(category+' '+sub+' '+detalhe) for s in
+            ('vbg','violencia_baseada_no_genero','violencia_sexual','abuso_sexual','exploracao_sexual','assedio_sexual'))
+        motivo,grupo=classificar_motivo(r)
+        complaints.append({'ID reclamação':_id_reclamacao(r),
+             'Data':data_publica(procurar(r,'data_registo','_submission_time')),
+             'Região':txt(procurar(r,'regiao')),'Sector':txt(procurar(r,'sector')),
+             'Localidade':'' if privacy else txt(procurar(r,'localidade')),
+             'Tema': 'Reservada' if privacy else grupo,
+             'Motivo': 'Reservada' if privacy else motivo,
+             'Situação':'Registada',
+             'Prioridade':'Reservada' if privacy else txt(procurar(r,'prioridade_nivel')),
+             'Privacidade':'Reservada' if privacy else 'Normal',
+             'Tipo de reclamante':'Reservado' if privacy else txt(procurar(r,'relacionamento')),
+             'Relacionado com o projeto':txt(procurar(r,'relacionada_projeto')),
+             'Ação realizada':'Sem seguimento registado',
+             'Remediação':'Não indicada','Valor de remediação (FCFA)':None,
+             'SLA cumprido':'Por verificar','N.º tratamentos':0,
+             'Referência':referencia(r,'reclamacoes',i)})
+    for i,r in enumerate(fontes.get('tratamentos',[])):
         if not isinstance(r,dict):continue
-        trat.append({"ID reclamação":_id_reclamacao(r),"Estado":txt(procurar(r,"estado","resultado")),
-                     "Data":txt(procurar(r,"data_resolucao","_submission_time")),
-                     "Responsável":txt(procurar(r,"responsavel_cgr", "responsavel")),
-                     "Referência":referencia(r,"tratamentos",i)})
+        trat.append({'ID reclamação':_id_reclamacao(r),
+            'Situação':resultado_publico(r),
+            'Estado processual':txt(procurar(r,'estado')),
+            'Resultado declarado':txt(procurar(r,'resultado')),
+            'Data':data_publica(procurar(r,'data_resolucao','_submission_time')),
+            'Ação realizada':_termos_multiplos(procurar(r,'acoes_tomadas'),ACOES_PUBLICAS),
+            'Remediação':_termos_multiplos(procurar(r,'remediacao'),REMEDIACOES_PUBLICAS),
+            'Valor de remediação (FCFA)':dinheiro(procurar(r,'valor_pago')),
+            'SLA cumprido':txt(procurar(r,'sla_cumprido')),
+            'Referência':referencia(r,'tratamentos',i)})
     por_recl=defaultdict(list)
     for t in trat:
-        if t["ID reclamação"]: por_recl[t["ID reclamação"]].append(t)
+        if t['ID reclamação']:por_recl[t['ID reclamação']].append(t)
     for c in complaints:
-        matches=por_recl.get(c["ID reclamação"],[])
+        matches=por_recl.get(c['ID reclamação'],[])
         if matches:
-            c["Estado"]=matches[-1]["Estado"] or "Com seguimento"
-            c["N.º tratamentos"]=len(matches)
-        else:c["N.º tratamentos"]=0
+            # Preferir a última resolução com resultado definido, não 'recebida' por defeito.
+            ult=matches[-1]
+            c['Situação']=ult['Situação'] or 'Com seguimento'
+            c['Ação realizada']=ult['Ação realizada']
+            c['Remediação']=ult['Remediação']
+            c['Valor de remediação (FCFA)']=ult['Valor de remediação (FCFA)']
+            c['SLA cumprido']=ult['SLA cumprido'] or 'Por verificar'
+            c['Data do tratamento']=ult['Data']
+            c['N.º tratamentos']=len(matches)
+        else:c['N.º tratamentos']=0
     potenciais=[]; byname=defaultdict(list)
     for p in pessoas:
         if p["Nome"] != "(sem nome)": byname[nome(p["Nome"])].append(p)
@@ -457,15 +552,19 @@ def enriquecer_previsoes(resultado: dict, itens: list[dict]) -> dict:
     Identidade/obrigação só é ligada em caso de código do recibo inequívoco.
     Não calcula saldo após deduções sem correspondência por obrigação.
     """
-    previsoes=[]; codigos=set(); repetidos=[]
+    previsoes=[]; vistos=set(); por_codigo=defaultdict(list); repetidos=[]
     for i,x in enumerate(itens):
         codigo=txt(x.get("codigo_recibo"))
         if not codigo: continue
-        if codigo in codigos:
-            repetidos.append({"Código":codigo,"Problema":"Repetição do código na lista de recibos"})
+        # Um código pode representar vários bens ou componentes; não eliminar
+        # itens com o mesmo código. Só linhas integralmente idênticas são descartadas.
+        assinatura=tuple(sorted((str(k),txt(v)) for k,v in x.items()))
+        if assinatura in vistos:
+            repetidos.append({"Código":codigo,"Problema":"Linha integralmente repetida na lista; ignorada"})
             continue
-        codigos.add(codigo)
+        vistos.add(assinatura)
         previsoes.append({"Código recibo":codigo,
+            "ID componente":f"COMP-{sha256((codigo+'|'+str(i)+'|'+str(assinatura)).encode()).hexdigest()[:12].upper()}",
             "Código mestre origem":txt(x.get("id_pap_v2")),
             "Nome":txt(x.get("nome_pap")),
             "Origem":txt(x.get("origem_compensacao")),
@@ -479,6 +578,10 @@ def enriquecer_previsoes(resultado: dict, itens: list[dict]) -> dict:
             "Localidade":txt(x.get("localidade")),
             "Documento":documento(x.get("numero_documento")),
             "Telefone":telefone(x.get("telefone"))})
+        por_codigo[codigo].append(previsoes[-1])
+    for cod,componentes in por_codigo.items():
+        if len(componentes)>1:
+            repetidos.append({"Código":cod,"Problema":f"{len(componentes)} componentes com o mesmo código: preservadas; conciliar pagamento por obrigação"})
     resultado["previsoes"]=previsoes
     resultado["repetidos_lista"]=repetidos
     resultado["stats"]["referencias_previstas"]=len(previsoes)
@@ -488,10 +591,14 @@ def enriquecer_previsoes(resultado: dict, itens: list[dict]) -> dict:
     for pag in resultado["pagamentos"]:
         codigo=pag.get("Código recibo", "")
         if codigo: por_codigo.setdefault(codigo,[]).append(pag)
+    por_codigo_comp=defaultdict(list)
+    for comp in previsoes:por_codigo_comp[comp['Código recibo']].append(comp)
     for x in previsoes:
         pag=por_codigo.get(x["Código recibo"],[])
-        x["Pagamento registado com mesmo código"] = sum(y["Montante (FCFA)"] or 0 for y in pag if y["Montante (FCFA)"] is not None and y["Montante (FCFA)"]>0)
-        x["Correspondência"] = ("Código coincidente — confirmar obrigação" if pag else "Sem ligação financeira demonstrada")
+        # Não repartir nem duplicar um pagamento de recibo comum a várias componentes.
+        unico=len(por_codigo_comp[x["Código recibo"]])==1
+        x["Pagamento registado com mesmo código"] = (sum(y["Montante (FCFA)"] or 0 for y in pag if (y["Montante (FCFA)"] or 0)>0) if unico else None)
+        x["Correspondência"] = ("Código partilhado — obrigação por conciliar" if not unico else ("Código coincidente — confirmar obrigação" if pag else "Sem ligação financeira demonstrada"))
     return resultado
 
 # ===== CONCILIACAO E ANALISE =====
@@ -518,7 +625,7 @@ def construir_indice(resultado):
     previsoes=[]
     for r in resultado.get('previsoes', []):
         x=dict(r)
-        refs=[_n(x.get('Código recibo')), _n(x.get('Código mestre origem'))]
+        refs=[_n(x.get('Código mestre origem'))]  # Recibo identifica obrigação, não identidade do PAP.
         candidates=set()
         for c in refs:
             candidates.update(por_codigo.get(c,set()))
@@ -531,10 +638,14 @@ def construir_indice(resultado):
         x['Estado associação'] = 'Associação por referência/documento' if len(candidates)==1 else ('Referências ambíguas' if len(candidates)>1 else 'Sem correspondência demonstrada')
         # Comparação conservadora por código de recibo; não descontar outros pagamentos do mesmo PAP.
         previsto=x.get('Previsto (FCFA)')
-        recebido=x.get('Pagamento registado com mesmo código') or 0
+        recebido=x.get('Pagamento registado com mesmo código')
         x['Montante por código (FCFA)']=recebido
-        if previsto is None:
+        if x.get('Correspondência','').startswith('Código partilhado'):
+            x['Situação obrigação']='Várias componentes — conciliar recibo'
+        elif previsto is None:
             x['Situação obrigação']='Avaliação não disponível'
+        elif recebido is None:
+            x['Situação obrigação']='Pagamento sem correspondência demonstrada'
         elif recebido>previsto:
             x['Situação obrigação']='Rever valor superior ao previsto'
         elif recebido==previsto and recebido>0:
@@ -654,6 +765,48 @@ def incluir_identidades_das_listas(resultado, previsoes):
     resultado['stats']['pap']=len(pessoas)
     resultado['stats']['pap_sem_par']=sum(p.get('PAR')!='Atualizado' for p in pessoas)
     return previsoes
+
+
+def metricas_pagamentos(pagamentos):
+    """Métricas publicáveis com separação de pessoas, operações e montantes."""
+    positivos=[x for x in pagamentos if (x.get('Montante (FCFA)') or 0)>0]
+    associados={x.get('PAP') for x in positivos if x.get('PAP') not in ('',None,'Por conciliar')}
+    por_pap=Counter(x.get('PAP') for x in positivos if x.get('PAP') not in ('',None,'Por conciliar'))
+    return {'operacoes':len(positivos),'pap_pagos':len(associados),
+            'sem_identidade':sum(x.get('PAP') in ('',None,'Por conciliar') for x in positivos),
+            'repetidos_pap':sum(n>1 for n in por_pap.values()),
+            'liquidado':sum(x['Montante (FCFA)'] for x in positivos)}
+
+
+def quantidade_bem(b):
+    """Não confundir entrada do inventário com unidade física."""
+    q=dinheiro(b.get('Quantidade'))
+    if q is None or q<=0:return None
+    return q
+
+
+def filtrar_pagamentos(pagamentos, previsoes, *, vaga='Todas', origem='PCN e PRAE',
+                       tipo='Todos', local='Todas', pap_ids=None):
+    """Não descartar silenciosamente pagamentos sem classificação: devolve-os à parte."""
+    pap_ids=set(pap_ids) if pap_ids is not None else None
+    referencias=defaultdict(list)
+    for c in previsoes:
+        code=txt(c.get('Código recibo'))
+        if code:referencias[code].append(c)
+    selecionados=[]; nao_classificados=[]
+    for p in pagamentos:
+        if vaga!='Todas' and str(p.get('Vaga') or 'Por identificar')!=vaga:continue
+        if pap_ids is not None and p.get('PAP') not in pap_ids:continue
+        if origem=='PCN e PRAE' and tipo=='Todos' and local=='Todas':
+            selecionados.append(p);continue
+        matches=referencias.get(txt(p.get('Código recibo')),[])
+        if not matches:
+            nao_classificados.append(p);continue
+        if any((origem=='PCN e PRAE' or c.get('Origem')==origem)
+               and (tipo=='Todos' or categoria_bem(str(c.get('Categoria') or '')+' '+str(c.get('Bem') or ''))==tipo)
+               and (local=='Todas' or c.get('Localidade')==local) for c in matches):
+            selecionados.append(p)
+    return selecionados,nao_classificados
 
 
 def interpretar_data(valor):
@@ -932,38 +1085,40 @@ if pagina=='Visão geral':
     tipo=sl3.selectbox('Tipo de bem',['Todos']+tipos,key='kpi_tipo')
     local=sl4.selectbox('Localização',['Todas']+sorted({str(x.get('Localidade')) for x in prev if x.get('Localidade')}),key='kpi_local')
     numero_bens=sl5.selectbox('N.º bens do PAP',['Todos','1','2','3','4 ou mais'],key='kpi_num_bens')
-    ps=[x for x in pagos if vaga=='Todas' or str(x.get('Vaga') or 'Por identificar')==vaga]
-    fin=[x for x in prev if (origem=='PCN e PRAE' or str(x.get('Origem') or 'Não indicada')==origem) and (tipo=='Todos' or categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or ''))==tipo) and (local=='Todas' or str(x.get('Localidade'))==local)]
-    # Filtro n.º bens: só o inventário PAR permite contar bens físicos com segurança.
+    fin=[x for x in prev if (origem=='PCN e PRAE' or str(x.get('Origem') or 'Não indicada')==origem)
+        and (tipo=='Todos' or categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or ''))==tipo)
+        and (local=='Todas' or str(x.get('Localidade'))==local)]
     contagem_bens=Counter(b.get('PAP') for b in bens if b.get('PAP'))
+    pap_scope=None
     if numero_bens!='Todos':
-        def quantidade_valida(pid):
-            n=contagem_bens.get(pid,0)
-            return n>=4 if numero_bens=='4 ou mais' else n==int(numero_bens)
-        fin=[x for x in fin if quantidade_valida(x.get('PAP associado'))]
-        ps=[x for x in ps if quantidade_valida(x.get('PAP'))]
-    # Pagamentos antigos sem categoria/origem explícita mantêm-se no total geral.
-    if tipo!='Todos':ps=[x for x in ps if categoria_bem(str(x.get('Bens/Componentes') or ''))==tipo]
-    bycod={str(x.get('Código recibo')) for x in fin}
-    if (origem!='PCN e PRAE' or local!='Todas'):
-        ps=[x for x in ps if str(x.get('Código recibo') or '') in bycod]
-    valor=sum(float(x.get('Montante (FCFA)') or 0) for x in ps if (x.get('Montante (FCFA)') or 0)>0)
-    pay_paps={str(x.get('PAP')) for x in ps if (x.get('Montante (FCFA)') or 0)>0 and x.get('PAP') not in ('','Por conciliar',None)}
+        pap_scope={x['ID'] for x in r['pessoas'] if ((contagem_bens.get(x['ID'],0)>=4)
+            if numero_bens=='4 ou mais' else contagem_bens.get(x['ID'],0)==int(numero_bens))}
+        fin=[x for x in fin if x.get('PAP associado') in pap_scope]
+    ps,sem_classe=filtrar_pagamentos(pagos,prev,vaga=vaga,origem=origem,tipo=tipo,local=local,pap_ids=pap_scope)
+    metricas=metricas_pagamentos(ps)
+    valor=metricas['liquidado']
+    pay_paps={x.get('PAP') for x in ps if (x.get('Montante (FCFA)') or 0)>0 and x.get('PAP') not in ('','Por conciliar',None)}
+    if sem_classe:
+        st.caption(f'{len(sem_classe)} pagamento(s) sem categoria/origem/localização demonstrada não entram na seleção detalhada. Consulta Pagamentos para os totais globais.')
     pap_atualizados={x.get('ID') for x in r['pessoas'] if x.get('PAR')=='Atualizado'}
     pap_novos={x['ID'] for x in r['pessoas'] if x.get('PAR')!='Atualizado'}
     pap_total=len(r['pessoas'])
     # A seleção de vaga não altera o universo mestre.
+    pagamentos_sem_pap=sum(1 for x in pagos if (x.get('Montante (FCFA)') or 0)>0 and x.get('PAP') in ('Por conciliar','',None))
+    if pagamentos_sem_pap:st.warning(f'{pagamentos_sem_pap} pagamento(s) positivo(s) sem identificação de beneficiário reconciliada; a contagem de PAP pagos poderá estar incompleta.')
     c1,c2,c3,c4=st.columns(4)
-    with c1:headline_card('PAP no universo operacional',f'{pap_total:,}'.replace(',',' '),'Atualização PAR + listas + beneficiários pagos')
+    with c1:headline_card('Total de PAP',f'{pap_total:,}'.replace(',',' '),'Universo operacional: atualização + listas + pagamentos', 'União operacional de pessoas únicas do PAR atualizado, listas definitivas e dois formulários de pagamentos. Correspondências ambíguas continuam sujeitas a revisão.')
     with c2:headline_card('PAP que receberam',str(len(pay_paps)),'Pessoas únicas com pagamento positivo', 'Um PAP conta uma vez, mesmo que tenha recebido várias operações em vagas diferentes.')
     with c3:headline_card('Montante liquidado',concise_money(valor)+' FCFA','Soma de pagamentos efetivos','Só montantes positivos dos dois formulários Kobo; não é o valor previsto.')
-    with c4:headline_card('Compensações previstas',concise_money(sum(float(x.get('Previsto (FCFA)') or 0) for x in fin))+' FCFA','Lista atual de valores aprovados', 'Valores das listas recentes; não equivalem ao saldo ainda por pagar.')
+    with c4:headline_card('Compensações previstas',concise_money(sum(float(x.get('Previsto (FCFA)') or 0) for x in fin))+' FCFA','Valores constantes das listas disponibilizadas', 'Valores das listas recentes; não equivalem ao saldo ainda por pagar.')
     if len(pay_paps)>pap_total:st.error('Incoerência: PAP pagos acima do universo operacional. Rever identidades e pagamentos.')
     if not prev:st.info('A lista financeira do Kobo ainda não está acessível; os PAP das novas listas e as compensações previstas podem estar incompletos.')
+    elif any(x.get('Estado associação','').startswith('Identidade adicional') for x in prev):
+        st.caption('O universo integra identidades ainda por validar. Não é um cadastro definitivo: a confirmação de correspondências pode ajustar a contagem.')
     st.markdown('<div style="height:13px"></div>',unsafe_allow_html=True)
     c1,c2,c3,c4=st.columns(4)
-    with c1:headline_card('PAP confirmados',len(pap_atualizados),'Pessoas únicas da atualização do PAR')
-    with c2:headline_card('Novos PAP identificados',len(pap_novos),'Listas e pagamentos ainda ausentes do PAR')
+    with c1:headline_card('PAP da atualização',len(pap_atualizados),'Pessoas únicas verificadas no formulário do PAR')
+    with c2:headline_card('PAP adicionais',len(pap_novos),'Identidades adicionais ou provisórias das listas e pagamentos')
     with c3:headline_card('Operações de pagamento',sum((x.get('Montante (FCFA)') or 0)>0 for x in ps),'Cada liquidação registada é uma operação','Um PAP pode receber várias vezes por bens ou momentos diferentes; não eliminar operações válidas.')
     with c4:headline_card('Reclamações registadas',len(r['reclamacoes']),'Seguimento em página própria')
     # Visualizações executivas
@@ -980,21 +1135,32 @@ if pagina=='Visão geral':
             st.plotly_chart(fig,use_container_width=True)
         else:st.info('Sem avaliações para esta seleção.')
     with right:
-        section('PAP por número de bens registados no PAR')
+        section('PAP por número de registos de bens no PAR')
         n_bens=Counter(x.get('PAP') for x in bens if x.get('PAP'))
         # Mostrar bens efetivamente inventariados. Recibos não são contados como bens físicos.
-        faixas=Counter(('1 bem' if n==1 else '2 bens' if n==2 else '3 bens' if n==3 else '4 ou mais bens') for n in n_bens.values())
+        faixas=Counter(('1 registo' if n==1 else '2 registos' if n==2 else '3 registos' if n==3 else '4 ou mais registos') for n in n_bens.values())
+        sem_inventario=len(r['pessoas'])-len(n_bens)
+        if sem_inventario>0:faixas['Sem inventário PAR']=sem_inventario
         if faixas:
             fig=px.pie(names=list(faixas),values=list(faixas.values()),hole=.66,color_discrete_sequence=['#0F4563','#22939B','#75C2B7','#D6A65E'])
             fig.update_layout(height=320,margin=dict(l=5,r=5,t=6,b=10),legend=dict(orientation='h',y=-.2,x=0,font_size=10))
             st.plotly_chart(fig,use_container_width=True)
         else:st.info('Sem bens associados nesta sincronização.')
+    if fin:
+        mapa_origem=defaultdict(float)
+        for x in fin:mapa_origem[x.get('Origem') or 'Não indicada']+=float(x.get('Previsto (FCFA)') or 0)
+        if len(mapa_origem)>1:
+            section('Compensações previstas por projeto de origem','O PCN efetua o pagamento; a origem da obrigação permanece PCN ou PRAE.')
+            origem_df=pd.DataFrame([{'Origem':k,'Previsto (FCFA)':v} for k,v in mapa_origem.items()])
+            fg=px.bar(origem_df,x='Origem',y='Previsto (FCFA)',text_auto='.2s',color_discrete_sequence=['#147987'])
+            fg.update_layout(height=255,margin=dict(l=5,r=5,t=6,b=10),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)')
+            st.plotly_chart(fg,use_container_width=True)
     left,right=st.columns([1.25,1],gap='large')
     with left:
-        section('Montante pago por vaga')
+        section('Montante pago por vaga — seleção atual')
         if pagos:
             groups=defaultdict(float)
-            for x in pagos:
+            for x in ps:
                 if (x.get('Montante (FCFA)') or 0)>0:groups[str(x.get('Vaga') or 'Por identificar')]+=float(x['Montante (FCFA)'])
             vals=pd.DataFrame([{'Vaga':k,'Liquidado (FCFA)':v} for k,v in groups.items()])
             fig=px.bar(vals,x='Vaga',y='Liquidado (FCFA)',text_auto='.2s',color_discrete_sequence=['#176083'])
@@ -1002,13 +1168,14 @@ if pagina=='Visão geral':
             st.plotly_chart(fig,use_container_width=True)
         else:st.info('Ainda sem pagamentos disponíveis.')
     with right:
-        section('Situação das reclamações')
-        cr=estado_reclamacoes(r)
-        if cr['registadas']:
-            fig=px.pie(names=['Com tratamento','Sem tratamento identificado'],values=[cr['com_tratamento'],cr['sem_tratamento']],hole=.66,color_discrete_sequence=['#239A8D','#D5A764'])
-            fig.update_layout(height=270,margin=dict(l=2,r=2,t=3,b=5),legend=dict(orientation='h',y=-.17,x=0,font_size=10))
+        section('Principais motivos das reclamações')
+        cont=Counter(x.get('Motivo') for x in r['reclamacoes'] if x.get('Privacidade')!='Reservada')
+        if cont:
+            mdf=pd.DataFrame([{'Motivo':k,'Casos':v} for k,v in cont.most_common(5)]).sort_values('Casos')
+            fig=px.bar(mdf,x='Casos',y='Motivo',orientation='h',text='Casos',color_discrete_sequence=['#147987'])
+            fig.update_layout(height=290,margin=dict(l=2,r=10,t=5,b=5),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)',xaxis_title='',yaxis_title='')
             st.plotly_chart(fig,use_container_width=True)
-        else:st.info('Sem reclamações disponíveis.')
+        else:st.info('Sem motivos publicáveis.')
     with st.expander('Como interpretar os indicadores'):
         st.write('**Total de PAP:** união de pessoas identificadas na atualização, nas listas atuais e nos pagamentos; não é a soma de submissões. **PAP compensados:** pessoas únicas com pelo menos uma operação positiva. **Operações:** um PAP pode ter vários pagamentos. **Bens:** quantidades registadas no inventário; subsistência é componente de compensação. **Previsto:** não equivale a saldo por pagar. **Vagas:** são classificadas por indicação explícita ou por intervalos aprovados de datas.')
         st.caption('Atualizado: '+p['atualizado']+' · Dados Kobo')
@@ -1031,7 +1198,7 @@ elif pagina=='Ficha individual do PAP':
             st.subheader(row.get('Nome','(sem nome)'))
             st.caption(f"ID operativo {chosen} · {row.get('PAR','')} · {row.get('Registos fonte',0)} referência(s) nas fontes")
             c1,c2,c3,c4=st.columns(4)
-            c1.metric('Bens no PAR',row['N.º bens PAR'])
+            c1.metric('Registos de bens PAR',row['N.º bens PAR'],help='Entradas do inventário; uma entrada pode representar várias árvores ou unidades.')
             c2.metric('Pagamentos registados',row['N.º pagamentos'])
             c3.metric('Valor recebido',money(row['Liquidado registado (FCFA)']))
             c4.metric('Compensações previstas associadas',row['Referências financeiras associadas'])
@@ -1058,8 +1225,8 @@ elif pagina=='Bens e compensações':
     itens_categorias=categorias_roster(bens)
     quantidades=Counter(x.get('PAP') for x in bens if x.get('PAP'))
     q1,q2,q3=st.columns(3)
-    q1.metric('PAP com bens no PAR',len(quantidades))
-    q2.metric('PAP com 2 ou mais bens',sum(n>=2 for n in quantidades.values()))
+    q1.metric('PAP com inventário PAR',len(quantidades),help='PAP com pelo menos uma entrada de bem registada na atualização.')
+    q2.metric('PAP com 2+ entradas de bens',sum(n>=2 for n in quantidades.values()))
     q3.metric('Categorias de bens',len(set(x['Categoria'] for x in itens_categorias)))
     nb=st.selectbox('Número de bens afetados por PAP',['Todos','1','2','3','4 ou mais'],key='filtro_n_bens')
     cats=st.multiselect('Categorias de bens',['Árvores','Infraestruturas','Terrenos','Subsistência e rendimentos','Outros bens'],key='cats_bens')
@@ -1077,12 +1244,29 @@ elif pagina=='Bens e compensações':
                 continue
             resumo_bens.append({'PAP':pid,'Nome':labels.get(pid,'PAP sem atualização'), 'Bens no PAR':n, 'Compensações previstas':por_comp.get(pid,0)})
         table(resumo_bens,height=320)
+    # Síntese de perdas por categoria: contagens de entradas e quantidade física, quando disponível.
+    if itens_categorias:
+        linhas_categoria=defaultdict(lambda:{'Entradas':0,'PAP':set(),'Unidades identificadas':0,'Sem quantidade':0})
+        for b in itens_categorias:
+            k=b['Categoria'];x=linhas_categoria[k];x['Entradas']+=1;x['PAP'].add(b.get('PAP'))
+            q=quantidade_bem(b)
+            if q is None:x['Sem quantidade']+=1
+            else:x['Unidades identificadas']+=q
+        df_cat=pd.DataFrame([{'Categoria':k,'Registos de bens':v['Entradas'],'PAP':len(v['PAP']),
+           'Quantidade indicada':v['Unidades identificadas'],'Sem quantidade informada':v['Sem quantidade']} for k,v in linhas_categoria.items()])
+        section('Perdas por categoria','Entradas do inventário e quantidades declaradas são medidas distintas.')
+        fig=px.bar(df_cat.sort_values('Registos de bens'),x='Registos de bens',y='Categoria',orientation='h',text='Registos de bens',color_discrete_sequence=['#16838a'])
+        fig.update_layout(height=270,margin=dict(l=4,r=5,t=5,b=5),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)')
+        st.plotly_chart(fig,use_container_width=True)
+        with st.expander('Quantidades físicas e cobertura por categoria'):
+            table(df_cat.to_dict('records'),height=265)
     tab_b,tab_p=st.tabs(['Inventário de bens','Lista financeira prevista'])
     with tab_b:
-        st.metric('Bens apresentados pelos filtros',len(itens_categorias))
+        st.metric('Registos de bens apresentados',len(itens_categorias))
         rows=itens_categorias
-        table(rows,height=440)
-        export(rows,'PCN_bens_par.csv','export_bens')
+        with st.expander('Consultar inventário detalhado'):
+            table(rows,height=440)
+            export(rows,'PCN_bens_par.csv','export_bens')
     with tab_p:
         if prev:
             a,b,c=st.columns(3)
@@ -1109,9 +1293,28 @@ elif pagina=='Pagamentos e vagas':
     vag=c2.selectbox('Vaga',['Todas']+sorted(set(str(x.get('Vaga') or 'Por identificar') for x in pagos)))
     estat=c3.selectbox('Liquidação',['Todos','Liquidado','Montante a verificar'])
     rows=[x for x in pagos if (source=='Todos' or x.get('Fonte')==source) and (vag=='Todas' or str(x.get('Vaga'))==vag) and (estat=='Todos' or x.get('Liquidação')==estat)]
-    st.metric('Valor filtrado',money(sum(x.get('Montante (FCFA)') or 0 for x in rows if (x.get('Montante (FCFA)') or 0)>0)))
-    table(rows,height=490)
-    export(rows,'PCN_pagamentos.csv','export_pay')
+    mm=metricas_pagamentos(rows)
+    k1,k2,k3,k4=st.columns(4)
+    k1.metric('PAP pagos na seleção',mm['pap_pagos'],help='Beneficiários únicos identificados com pagamento positivo.')
+    k2.metric('Operações liquidadas',mm['operacoes'],help='Uma pessoa pode receber em mais de uma operação.')
+    k3.metric('Valor liquidado',money(mm['liquidado']))
+    k4.metric('PAP com vários pagamentos',mm['repetidos_pap'],help='Nem todo pagamento repetido é duplicação indevida.')
+    if mm['sem_identidade']:
+        st.warning(f"{mm['sem_identidade']} operação(ões) positiva(s) sem identidade associada; a cobertura de PAP pode estar subestimada.")
+    if rows:
+        por_vaga=defaultdict(lambda:{'operações':0,'montante':0,'PAP':set()})
+        for pag in rows:
+            if (pag.get('Montante (FCFA)') or 0)<=0:continue
+            key=str(pag.get('Vaga') or 'Por identificar')
+            v=por_vaga[key];v['operações']+=1;v['montante']+=pag['Montante (FCFA)']
+            if pag.get('PAP') not in ('','Por conciliar',None):v['PAP'].add(pag['PAP'])
+        dados_vaga=[{'Vaga':k,'PAP pagos':len(x['PAP']),'Operações':x['operações'],
+                     'Liquidado (FCFA)':x['montante']} for k,x in por_vaga.items()]
+        section('Cobertura e montantes por vaga','Pessoas únicas, operações e valores não devem ser confundidos.')
+        table(dados_vaga,height=230)
+    with st.expander('Consultar operações individuais'):
+        table(rows,height=420)
+        export(rows,'PCN_pagamentos.csv','export_pay')
     section('Cronologia dos pagamentos')
     st.caption('Os períodos abaixo são identificados pelas datas observadas e devem ser validados antes de serem designados como vagas oficiais.')
     table(p.get('periodos',[]),height=230)
@@ -1134,25 +1337,82 @@ elif pagina=='Pagamentos e vagas':
     st.caption('Pagamentos repetidos à mesma pessoa podem ser legítimos; o controlo de duplicações deve ser feito por obrigação e referência de operação.')
 
 elif pagina=='Reclamações e tratamentos':
-    panel_intro('Reclamações e tratamento','Situação das reclamações recebidas e medidas de resolução.')
+    panel_intro('Reclamações e respostas','Que problemas são comunicados, qual o seu tratamento e que soluções foram aplicadas.')
+    reclam=r['reclamacoes']
+    publicas=[x for x in reclam if x.get('Privacidade')!='Reservada']
     ss=estado_reclamacoes(r)
+    concluidas={'Resolvida','Não procedente','Arquivada'}
+    finalizadas=sum(x.get('Situação') in concluidas for x in reclam)
+    sem_seguimento=sum(not x.get('N.º tratamentos') for x in reclam)
     a,b,c,d=st.columns(4)
-    a.metric('Reclamações',ss['registadas'])
-    b.metric('Com seguimento',ss['com_tratamento'])
-    c.metric('Sem tratamento identificado',ss['sem_tratamento'])
-    d.metric('Tratamentos sem ligação',ss['tratamentos_orfaos'])
-    codigo=st.text_input('Pesquisar pelo código da reclamação ou localização')
-    rr=[x for x in r['reclamacoes'] if x.get('Privacidade')!='Reservada' and (not codigo or codigo.casefold() in ' '.join(str(x.get(k,'')) for k in ('ID reclamação','Região','Sector','Localidade')).casefold())]
-    table(rr,height=360)
-    st.caption('Os casos reservados são apresentados apenas nos indicadores agregados; não aparecem na pesquisa nem nas listas públicas.')
-    if rr:
-        ids=sorted(set(str(x.get('ID reclamação') or '') for x in rr if x.get('ID reclamação')))
-        if ids:
-            escolhido=st.selectbox('Consultar histórico de tratamento',ids)
-            tratamento=[x for x in r['tratamentos'] if str(x.get('ID reclamação') or '')==escolhido]
-            section('Etapas de tratamento — '+escolhido)
-            table(tratamento,height=275)
-    st.caption('Uma reclamação pode ter vários tratamentos. Os casos reservados não divulgam elementos de identificação pessoal.')
+    a.metric('Recebidas',len(reclam),help='Total de reclamações registadas no Kobo, incluindo casos reservados.')
+    b.metric('Com seguimento',ss['com_tratamento'],help='Reclamações com pelo menos um registo correspondente de tratamento.')
+    c.metric('Com desfecho final',finalizadas,help='Resultado resolvida, não procedente ou estado arquivada. Não confundir com apenas terem seguimento.')
+    d.metric('Sem seguimento registado',sem_seguimento,help='Não foi encontrada uma ficha de tratamento ligada ao registo inicial.')
+    if reclam:
+        st.caption(f"{sum(x.get('Privacidade')=='Reservada' for x in reclam)} casos reservados incluídos apenas nos totais. Os motivos e localizações destes casos não são publicados.")
+    # Resumo informativo; não divulgar texto livre, reclamantes, códigos ou dados sensíveis.
+    col1,col2=st.columns([1.35,1],gap='large')
+    with col1:
+        section('Principais motivos das reclamações','Classificação retirada das categorias e subcategorias do formulário.')
+        motivos=Counter(x['Motivo'] for x in publicas)
+        if motivos:
+            df_m=pd.DataFrame([{'Motivo':k,'Reclamações':v} for k,v in motivos.most_common(12)])
+            fig=px.bar(df_m.sort_values('Reclamações'),x='Reclamações',y='Motivo',orientation='h',text='Reclamações',color_discrete_sequence=['#147987'])
+            fig.update_layout(height=max(310,34*len(df_m)+75),margin=dict(l=5,r=18,t=8,b=5),xaxis_title='N.º de reclamações',yaxis_title='',plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)')
+            st.plotly_chart(fig,use_container_width=True)
+        else:st.info('Sem temas publicáveis nesta seleção.')
+    with col2:
+        section('Situação do tratamento','Resultado registado no formulário de seguimento.')
+        estados=Counter(x.get('Situação') or 'Por classificar' for x in publicas)
+        if estados:
+            dfe=pd.DataFrame([{'Situação':k,'Casos':v} for k,v in estados.items()])
+            fig=px.pie(dfe,names='Situação',values='Casos',hole=.64,color_discrete_sequence=['#15877c','#e1ab56','#3a7194','#a1b6c3','#c87c76'])
+            fig.update_layout(height=320,margin=dict(l=4,r=4,t=5,b=10),legend=dict(orientation='h',y=-.22,x=0,font_size=10))
+            st.plotly_chart(fig,use_container_width=True)
+        else:st.info('Sem estados publicáveis.')
+    section('O que foi feito para responder às reclamações')
+    resolucoes=Counter()
+    for x in publicas:
+        for part in str(x.get('Remediação') or '').split(', '):
+            if part and part!='Não especificada':resolucoes[part]+=1
+    if resolucoes:
+        cols=st.columns(min(len(resolucoes),4))
+        for i,(k,v) in enumerate(resolucoes.most_common(4)):
+            cols[i].metric(k,v)
+    else:st.caption('Não há remediações suficientemente classificadas nos dados disponíveis.')
+    col_geo,col_projeto=st.columns(2,gap='large')
+    with col_geo:
+        section('Localidades com mais reclamações')
+        local_counts=Counter(x.get('Localidade') or 'Não indicada' for x in publicas)
+        if local_counts:
+            lloc=pd.DataFrame([{'Localidade':k,'Casos':v} for k,v in local_counts.most_common(8)]).sort_values('Casos')
+            fig=px.bar(lloc,x='Casos',y='Localidade',orientation='h',text='Casos',color_discrete_sequence=['#267b97'])
+            fig.update_layout(height=280,margin=dict(l=2,r=10,t=10,b=5),xaxis_title='',yaxis_title='',plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)')
+            st.plotly_chart(fig,use_container_width=True)
+        else:st.info('Sem localidades públicas identificadas.')
+    with col_projeto:
+        section('Relação com o projeto')
+        sim=sum(norm(x.get('Relacionado com o projeto'))=='sim' for x in publicas)
+        nao=sum(norm(x.get('Relacionado com o projeto'))=='nao' for x in publicas)
+        indisponivel=len(publicas)-sim-nao
+        st.metric('Relacionadas com o projeto',sim)
+        st.metric('Não relacionadas / por confirmar',nao+indisponivel,
+                  help='O formulário permite registar reclamações não relacionadas com o projeto; estas não devem ser confundidas com reclamações de compensações.')
+    section('Consulta das reclamações não reservadas','A tabela apresenta assunto, resposta e localização sem códigos internos nem identificação dos reclamantes.')
+    c1,c2,c3=st.columns(3)
+    temas=sorted(set(x['Tema'] for x in publicas if x.get('Tema')))
+    filt_tema=c1.selectbox('Tema',['Todos']+temas,key='r_tema')
+    filtro_situacao=c2.selectbox('Situação',['Todas']+sorted(set(x.get('Situação') or 'Não indicada' for x in publicas)),key='r_sit')
+    filtro_local=c3.selectbox('Localidade',['Todas']+sorted(set(x.get('Localidade') or '' for x in publicas if x.get('Localidade'))),key='r_local')
+    rr=[x for x in publicas if (filt_tema=='Todos' or x.get('Tema')==filt_tema)
+        and (filtro_situacao=='Todas' or x.get('Situação')==filtro_situacao)
+        and (filtro_local=='Todas' or x.get('Localidade')==filtro_local)]
+    colunas=['Data','Tema','Motivo','Situação','Ação realizada','Remediação','SLA cumprido','Região','Sector','Localidade']
+    table(rr,cols=colunas,height=440)
+    st.caption('As descrições livres podem conter nomes e outras informações pessoais; por isso são usadas na gestão interna, mas não são publicadas automaticamente. Os códigos internos servem apenas para conciliar registo e tratamento.')
+    if ss['tratamentos_orfaos']:
+        st.caption(f"Controlo interno: {ss['tratamentos_orfaos']} tratamento(s) ainda sem correspondência no registo de reclamações.")
 
 elif pagina=='Qualidade dos dados':
     panel_intro('Qualidade dos dados','Registos com identificação por confirmar e possíveis correspondências.')
@@ -1161,6 +1421,14 @@ elif pagina=='Qualidade dos dados':
     b.metric('PAP sem atualização PAR',s.get('pap_sem_par',0))
     c.metric('Pendências de dados',len(r.get('pendencias',[])))
     d.metric('Códigos repetidos na lista',len(r.get('repetidos_lista',[])))
+    # Indicadores de impacto: além de contar problemas, mostrar pagamentos/valores afetados.
+    n_sem=sum((v.get('Montante (FCFA)') or 0)>0 and v.get('PAP') in ('','Por conciliar',None) for v in pagos)
+    v_sem=sum((v.get('Montante (FCFA)') or 0) for v in pagos if (v.get('Montante (FCFA)') or 0)>0 and v.get('PAP') in ('','Por conciliar',None))
+    av1,av2,av3=st.columns(3)
+    av1.metric('Pagamentos sem PAP associado',n_sem)
+    av2.metric('Valor desses pagamentos',money(v_sem))
+    av3.metric('Componentes sem PAP associado',sum(not x.get('PAP associado') for x in prev))
+    st.caption('Os alertas não equivalem automaticamente a erros ou pagamentos indevidos; identificam casos que exigem conferência.')
     t1,t2,t3,t4=st.tabs(['Identidades','Pendências','Submissões repetidas','Códigos dos recibos'])
     with t1:
         table(r.get('duplicados',[]),height=410)
@@ -1173,6 +1441,13 @@ elif pagina=='Qualidade dos dados':
 elif pagina=='Fontes e atualização':
     panel_intro('Fontes e atualização','Situação da sincronização dos formulários KoboToolbox.')
     table(status,height=280)
+    esperado={'Atualização do PAR':234,'Registo de Pagamentos — Lote I':297,
+        'Pagamentos — formulário recente':110,'Registo de reclamações':145,
+        'Seguimento e tratamento de reclamações':81}
+    st.caption('Comparação informativa com o último conjunto de quantidades confirmado pela coordenação; divergências podem resultar de novos registos.')
+    comparacao=[{'Fonte':e['Fonte'],'Último número de referência':esperado.get(e['Fonte']),
+      'Atual Kobo':e.get('Submissões'),'Diferença':((e.get('Submissões') or 0)-esperado[e['Fonte']] if e.get('Estado')=='Ligado' else None)} for e in status if e['Fonte'] in esperado]
+    table(comparacao,height=250)
     st.markdown('**Lista de compensações anexada ao formulário recente**')
     st.info(p['media'])
     st.caption('Servidor configurado: '+base)
