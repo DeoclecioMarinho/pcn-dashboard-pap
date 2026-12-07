@@ -1,11 +1,6 @@
-__pycache__/
-.pytest_cache/
 .streamlit/secrets.toml
 .env
 data/
-*.sqlite
 *.db
-*.xlsx
-*.xls
-*.csv
-*.zip
+*.sqlite
+__pycache__/

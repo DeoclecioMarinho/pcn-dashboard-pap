@@ -1,4 +1,4 @@
-"""PCN · Sistema Integrado V6 — Web profissional. Código autónomo e sem dados privados.
+"""PCN · Portal público de seguimento das compensações. Ligação direta ao Kobo.
 Acesso exclusivo às fontes Kobo configuradas nas Secrets; não grava em servidor.
 """
 from __future__ import annotations
@@ -636,7 +636,7 @@ import plotly.express as px
 import streamlit as st
 
 
-st.set_page_config(page_title="PCN | Sistema Integrado V6", page_icon="📊", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="PCN | Portal de Compensações", page_icon="📊", layout="wide", initial_sidebar_state="expanded")
 st.markdown("""<style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 html, body, [class*="css"], [data-testid="stAppViewContainer"] {font-family:Inter,Arial,sans-serif;}
@@ -681,28 +681,9 @@ def secret(key, default=""):
         return str(os.getenv(key,default)).strip()
 
 
-def login():
-    pw=secret("APP_PASSWORD")
-    if not pw:
-        st.error("Acesso reservado. Configura APP_PASSWORD nas Secrets do Streamlit.")
-        st.stop()
-    if st.session_state.get('logged'):
-        return
-    st.markdown('<div class="pcn-kicker">Unidade de Gestão do Projeto</div>', unsafe_allow_html=True)
-    st.title("PCN · Sistema Integrado de Seguimento")
-    st.caption("Acesso reservado aos dados dos PAP, compensações, pagamentos e reclamações.")
-    with st.form('login'):
-        entered=st.text_input("Palavra-passe",type="password")
-        submitted=st.form_submit_button("Entrar",type="primary")
-    if submitted:
-        viewer=secret("VIEWER_PASSWORD")
-        if hmac.compare_digest(entered.encode(),pw.encode()):
-            st.session_state['logged']=True;st.session_state['role']='gestao';st.rerun()
-        elif viewer and not hmac.compare_digest(viewer.encode(),pw.encode()) and hmac.compare_digest(entered.encode(),viewer.encode()):
-            st.session_state['logged']=True;st.session_state['role']='consulta';st.rerun()
-        else:
-            st.error("Palavra-passe incorreta.")
-    st.stop()
+# Portal público: sem ecrã de autenticação. Credenciais Kobo apenas no servidor.
+# Não incluir documentos, contactos ou dados reservados na interface ou em exportações.
+PUBLICO=True
 
 
 def money(v):
@@ -712,19 +693,39 @@ def money(v):
     except (ValueError,TypeError):return "—"
 
 
+# Os dados podem conter nomes públicos de beneficiários, mas nunca documentos/contactos.
+PRIVATE_COLUMNS={"Documento","Telefone","Contacto","N.º documento","Número documento","_uuid","_id","Responsável","Observações","Email","E-mail","GPS","Recibo","Referência"}
+def dados_publicos(df):
+    if df.empty:return df
+    forbidden={"telefone","contacto","documento","email","e-mail","gps","foto","imagem","responsável","responsavel","uuid","anexo","observações","observacoes","morada","nascimento","coordenadas","recibo","detalhe","referência","referencia"}
+    cols=[c for c in df.columns if not any(x in str(c).casefold() for x in forbidden) and c not in PRIVATE_COLUMNS]
+    return df[cols].copy()
+
+def categoria_bem(texto):
+    t=norm(texto).upper()
+    if any(k in t for k in ("ARVOR","CAJUEIR","MANGUEIR","PALMEIR","FRUTIF")):return "Árvores"
+    if any(k in t for k in ("INFRA","CASA","ARMAZ","BOUTIQUE","CONTENTOR","LOJA","MURO","CONSTRU")):return "Infraestruturas"
+    if any(k in t for k in ("SUBSIST","INQUILIN","RENDIMENT","ALUGUER")):return "Subsistência e rendimentos"
+    if "TERREN" in t or "PARCEL" in t:return "Terrenos"
+    return "Outros bens"
+
+def categorias_roster(rows):
+    return [{**b,"Categoria":categoria_bem(' '.join(map(str,[b.get('Tipo',''),b.get('Especificação','')]))) } for b in rows]
+
 def table(rows, cols=None, key=None, height=380):
     if rows is None or len(rows)==0:
         st.info("Não há registos disponíveis para os filtros atuais.")
         return pd.DataFrame()
     df=pd.DataFrame(rows)
     if cols: df=df[[c for c in cols if c in df.columns]]
+    df=dados_publicos(df)
     st.dataframe(df,hide_index=True,use_container_width=True,height=height,key=key)
     return df
 
 
 def export(rows,filename,key,label="Exportar CSV"):
     if not rows:return
-    st.download_button(label,pd.DataFrame(rows).to_csv(index=False).encode('utf-8-sig'),
+    st.download_button(label,dados_publicos(pd.DataFrame(rows)).to_csv(index=False).encode('utf-8-sig'),
                        file_name=filename,mime='text/csv',key=key)
 
 
@@ -769,7 +770,6 @@ def get_data(base,token):
                 'atualizado':datetime.now(timezone.utc).strftime('%d/%m/%Y, %H:%M UTC')}
 
 
-login()
 token=secret('KOBO_TOKEN')
 base=secret('KOBO_BASE_URL','https://kf.kobotoolbox.org') or 'https://kf.kobotoolbox.org'
 if not token:
@@ -779,30 +779,26 @@ if not base.startswith('https://'):
     st.error('KOBO_BASE_URL deve começar por https://.')
     st.stop()
 
-role=st.session_state.get('role','gestao')
-viewer=role=='consulta'
+viewer=False
 with st.sidebar:
     st.markdown('## PCN · Seguimento')
-    st.caption('Compensações · PAP · Reclamações')
+    st.caption('PAP · Compensações · Reclamações')
     st.divider()
-    opcoes=['Visão geral'] if viewer else [
+    opcoes=[
         'Visão geral','Ficha individual do PAP','Bens e compensações','Pagamentos e vagas',
-        'Reclamações e tratamentos','Qualidade e duplicações','Ligações Kobo']
+        'Reclamações e tratamentos','Qualidade dos dados','Fontes e atualização']
     simbolos={'Visão geral':'▦  Visão geral','Ficha individual do PAP':'♙  Ficha individual do PAP',
     'Bens e compensações':'♧  Bens e compensações','Pagamentos e vagas':'▤  Pagamentos e vagas',
-    'Reclamações e tratamentos':'◎  Reclamações e tratamentos','Qualidade e duplicações':'◇  Qualidade e duplicações',
-    'Ligações Kobo':'↔  Ligações Kobo'}
+    'Reclamações e tratamentos':'◎  Reclamações e tratamentos','Qualidade dos dados':'◇  Qualidade dos dados',
+    'Fontes e atualização':'↔  Fontes e atualização'}
     pagina=st.radio('Navegação',opcoes,label_visibility='collapsed',format_func=lambda v:simbolos.get(v,v))
     st.divider()
-    st.caption('Origem das obrigações: PCN e PRAE')
-    st.caption('Entidade pagadora: PCN')
+    st.caption('Obrigações PCN e PRAE · Pagamento PCN')
     if st.button('↻  Sincronizar Kobo',use_container_width=True):
         st.session_state.pop('pcn_data',None)
         st.session_state.pop('pcn_at',None)
         st.rerun()
-    if st.button('Terminar sessão',use_container_width=True):
-        for k in ('logged','role','pcn_data','pcn_at'):st.session_state.pop(k,None)
-        st.rerun()
+
 
 # Só os dados da própria sessão. Uma nova sessão consulta novamente o Kobo.
 if 'pcn_data' not in st.session_state or time.monotonic()-st.session_state.get('pcn_at',0)>300:
@@ -818,98 +814,108 @@ p=st.session_state['pcn_data']; r=p['raw']; s=r['stats']
 prev=p['previstos']; fichas=p['fichas']; pagos=r['pagamentos']; bens=r['bens']
 status=p['estado']; falhas=[x for x in status if x.get('Estado')!='Ligado']
 
-st.markdown('<div class="pcn-kicker">PCN / PRAE · Sistema de seguimento V6</div>',unsafe_allow_html=True)
+
 if falhas:
-    st.warning(f"{len(falhas)} de 5 ligações Kobo indisponíveis. Alguns indicadores são parciais; consulta 'Ligações Kobo'.")
+    st.warning(f"{len(falhas)} de 5 ligações Kobo indisponíveis. Alguns indicadores são parciais; consulta 'Fontes e atualização'.")
 
 if pagina=='Visão geral':
-    panel_intro('Situação das compensações · PCN',
-        'Painel executivo do Lote I · Reabilitação Safim–Bula–São Vicente–Antotinha · Origem PCN e PRAE, entidade pagadora PCN.')
-    st.caption('Atualização das fontes: '+p['atualizado']+' · Dados consultados diretamente no KoboToolbox')
-    if not prev:st.info('A lista financeira prevista não foi obtida do anexo Media. Os valores previstos e a distribuição por origem podem estar incompletos.')
-    confirmados=sum(x.get('PAR')=='Atualizado' for x in r['pessoas'])
-    pessoas_pag={x.get('PAP') for x in pagos if (x.get('Montante (FCFA)') or 0)>0 and x.get('PAP') not in ('','Por conciliar',None)}
-    cards=[('Identidades com atualização PAR',f'{confirmados:,}'.replace(',',' '),'Identidades operacionais com atualização PAR'),
-           ('Operações de pagamento',f"{s.get('pagamentos_positivos',0):,}".replace(',',' '),'Submissões com valor positivo no Kobo'),
-           ('Montante liquidado',concise_money(s.get('pago',0))+' FCFA','Todas as operações positivas dos formulários'),
-           ('Reclamações recebidas',f"{s.get('reclamacoes',0):,}".replace(',',' '),'Registos do mecanismo de reclamações')]
-    slots=st.columns(4)
-    for col,(label,value,note) in zip(slots,cards):
-        with col:headline_card(label,value,note)
+    st.markdown('<div class="pcn-hero"><div class="pcn-kicker" style="color:#b0d9dd">PROJETO DE CONECTIVIDADE NORTE</div><h2>Compensações e reassentamento · Lote I</h2><p>Estrada Safim – Bula – São Vicente – Antotinha | Origem PCN / PRAE · Entidade pagadora PCN</p></div>',unsafe_allow_html=True)
+    # O filtro da vaga altera as métricas de pagamentos; o universo PAP não muda.
+    sl1,sl2,sl3,sl4=st.columns([1.2,1.2,1.1,1.1])
+    vagas=sorted({str(x.get('Vaga') or 'Por identificar') for x in pagos})
+    vaga=sl1.selectbox('Vaga de pagamento',['Todas']+vagas,key='kpi_vaga')
+    origens=sorted({str(x.get('Origem') or 'Não indicada') for x in prev})
+    origem=sl2.selectbox('Origem da compensação',['PCN e PRAE']+origens,key='kpi_origem')
+    tipos=sorted({categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or '')) for x in prev})
+    tipo=sl3.selectbox('Tipo de bem',['Todos']+tipos,key='kpi_tipo')
+    local=sl4.selectbox('Localização',['Todas']+sorted({str(x.get('Localidade')) for x in prev if x.get('Localidade')}),key='kpi_local')
+    ps=[x for x in pagos if vaga=='Todas' or str(x.get('Vaga') or 'Por identificar')==vaga]
+    fin=[x for x in prev if (origem=='PCN e PRAE' or str(x.get('Origem') or 'Não indicada')==origem) and (tipo=='Todos' or categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or ''))==tipo) and (local=='Todas' or str(x.get('Localidade'))==local)]
+    # Pagamentos antigos sem categoria/origem explícita mantêm-se no total geral.
+    if tipo!='Todos':ps=[x for x in ps if categoria_bem(str(x.get('Bens/Componentes') or ''))==tipo]
+    bycod={str(x.get('Código recibo')) for x in fin}
+    if (origem!='PCN e PRAE' or local!='Todas'):
+        ps=[x for x in ps if str(x.get('Código recibo') or '') in bycod]
+    valor=sum(float(x.get('Montante (FCFA)') or 0) for x in ps if (x.get('Montante (FCFA)') or 0)>0)
+    pay_paps={str(x.get('PAP')) for x in ps if (x.get('Montante (FCFA)') or 0)>0 and x.get('PAP') not in ('','Por conciliar',None)}
+    pap_atualizados={x.get('ID') for x in r['pessoas'] if x.get('PAR')=='Atualizado'}
+    pap_novos={x.get('PAP associado') for x in prev if x.get('PAP associado') and x.get('PAP associado') not in pap_atualizados}
+    pap_total=len(pap_atualizados | pap_novos)
+    # A seleção de vaga não altera o universo mestre.
+    c1,c2,c3,c4=st.columns(4)
+    with c1:headline_card('PAP no universo operacional',f'{pap_total:,}'.replace(',',' '),'Atualização PAR + novos identificados')
+    with c2:headline_card('PAP que receberam',str(len(pay_paps)),'Pessoas ligadas a pagamentos da seleção')
+    with c3:headline_card('Montante liquidado',concise_money(valor)+' FCFA','Pagamentos registados no Kobo')
+    with c4:headline_card('Compensações previstas',concise_money(sum(float(x.get('Previsto (FCFA)') or 0) for x in fin))+' FCFA','Lista das avaliações recentes')
+    if not prev:st.info('A lista financeira do Kobo ainda não está acessível; os PAP das novas listas e as compensações previstas podem estar incompletos.')
     st.markdown('<div style="height:13px"></div>',unsafe_allow_html=True)
-    d1,d2,d3,d4=st.columns(4)
-    with d1:headline_card('Bens registados no PAR',s.get('bens',0),'Itens do roster, não pessoas')
-    with d2:headline_card('Referências de compensação',s.get('referencias_previstas',0),'Recibos previstos, não PAP únicos')
-    with d3:headline_card('Montante previsto',concise_money(s.get('total_previsto',0))+' FCFA','Avaliações recentes, não saldo financeiro')
-    with d4:headline_card('PAP com pagamentos associados',len(pessoas_pag),'Associação operacional; evitar dupla contagem')
-    st.markdown('<div style="height:12px"></div>',unsafe_allow_html=True)
-    st.markdown('<div class="pcn-eyeline">A situação financeira separa <b>valores previstos</b> de <b>pagamentos liquidados</b>. Não são períodos ou universos necessariamente equivalentes; por isso não se calcula uma taxa global de execução sem conciliação.</div>',unsafe_allow_html=True)
-
-    left,right=st.columns([1.3,1],gap='large')
+    c1,c2,c3,c4=st.columns(4)
+    with c1:headline_card('PAP confirmados',len(pap_atualizados),'Identidades após atualização do PAR')
+    with c2:headline_card('Novos PAP identificados',len(pap_novos),'Das listas recentes, não repetidos no PAR')
+    with c3:headline_card('Operações de pagamento',sum((x.get('Montante (FCFA)') or 0)>0 for x in ps),'Uma pessoa pode ter várias operações')
+    with c4:headline_card('Reclamações registadas',len(r['reclamacoes']),'Seguimento em página própria')
+    # Visualizações executivas
+    left,right=st.columns([1.25,1],gap='large')
     with left:
-        section('Compensações previstas por tipo','Distribuição financeira das avaliações recentes')
-        if prev:
-            df=pd.DataFrame(prev)
+        section('Distribuição das compensações por tipo')
+        if fin:
+            df=pd.DataFrame(fin)
+            df['Categoria de bem']=[categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or '')) for x in fin]
             df['Previsto (FCFA)']=pd.to_numeric(df['Previsto (FCFA)'],errors='coerce').fillna(0)
-            agg=df.groupby('Categoria',dropna=False)['Previsto (FCFA)'].sum().sort_values().reset_index()
-            fig=px.bar(agg,y='Categoria',x='Previsto (FCFA)',orientation='h',text_auto='.2s',
-                labels={'Categoria':'','Previsto (FCFA)':'Montante previsto (FCFA)'},color_discrete_sequence=['#247e8b'])
-            fig.update_traces(marker_line_width=0,textposition='outside',cliponaxis=False)
-            fig.update_layout(height=340,margin=dict(l=5,r=35,t=8,b=20),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)',showlegend=False)
+            agg=df.groupby('Categoria de bem',as_index=False)['Previsto (FCFA)'].sum().sort_values('Previsto (FCFA)')
+            fig=px.bar(agg,x='Previsto (FCFA)',y='Categoria de bem',orientation='h',text_auto='.2s',color_discrete_sequence=['#197C83'])
+            fig.update_layout(height=320,margin=dict(l=8,r=28,t=10,b=15),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)',xaxis_title='FCFA',yaxis_title='')
             st.plotly_chart(fig,use_container_width=True)
-        else:st.info('À espera do CSV de compensações na Media Kobo.')
+        else:st.info('Sem avaliações para esta seleção.')
     with right:
-        section('Origem das compensações','O PCN é responsável pelo pagamento de ambas')
-        if prev:
-            df=pd.DataFrame(prev)
-            grouped=df.groupby('Origem',dropna=False)['Previsto (FCFA)'].sum().reset_index()
-            grouped['Origem']=grouped['Origem'].replace('', 'Não indicada')
-            fig=px.pie(grouped,values='Previsto (FCFA)',names='Origem',hole=.69,
-                color_discrete_sequence=['#154a68','#66b3ad','#c6a166'])
-            fig.update_traces(textinfo='percent+label',textposition='outside')
-            fig.update_layout(height=340,margin=dict(l=5,r=5,t=8,b=10),showlegend=False)
+        section('PAP por número de bens')
+        n_bens=Counter(x.get('PAP') for x in bens if x.get('PAP'))
+        # Complementar com bens de listas recentes para PAP sem inventário atualizado.
+        por_pap_lista=defaultdict(set)
+        for x in prev:
+            if x.get('PAP associado'):por_pap_lista[x['PAP associado']].add(str(x.get('Código recibo')))
+        for pid,refs in por_pap_lista.items():
+            if not n_bens.get(pid):n_bens[pid]=len(refs)
+        faixas=Counter(('1 bem' if n==1 else '2 bens' if n==2 else '3 bens' if n==3 else '4 ou mais bens') for n in n_bens.values())
+        if faixas:
+            fig=px.pie(names=list(faixas),values=list(faixas.values()),hole=.66,color_discrete_sequence=['#0F4563','#22939B','#75C2B7','#D6A65E'])
+            fig.update_layout(height=320,margin=dict(l=5,r=5,t=6,b=10),legend=dict(orientation='h',y=-.2,x=0,font_size=10))
             st.plotly_chart(fig,use_container_width=True)
-        else:st.info('Origem financeira indisponível.')
-    l2,r2=st.columns([1.3,1],gap='large')
-    with l2:
-        section('Pagamentos liquidados por formulário','O formulário histórico pode conter mais de uma vaga')
+        else:st.info('Sem bens associados nesta sincronização.')
+    left,right=st.columns([1.25,1],gap='large')
+    with left:
+        section('Montante pago por vaga')
         if pagos:
-            pg=pd.DataFrame(pagos)
-            pg['Montante (FCFA)']=pd.to_numeric(pg['Montante (FCFA)'],errors='coerce').fillna(0).clip(lower=0)
-            agg=pg.groupby('Fonte',dropna=False)['Montante (FCFA)'].sum().reset_index()
-            fig=px.bar(agg,x='Fonte',y='Montante (FCFA)',text_auto='.3s',color_discrete_sequence=['#1c5976'])
-            fig.update_layout(height=290,margin=dict(l=5,r=5,t=6,b=30),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)',xaxis_title='',yaxis_title='FCFA')
+            groups=defaultdict(float)
+            for x in pagos:
+                if (x.get('Montante (FCFA)') or 0)>0:groups[str(x.get('Vaga') or 'Por identificar')]+=float(x['Montante (FCFA)'])
+            vals=pd.DataFrame([{'Vaga':k,'Liquidado (FCFA)':v} for k,v in groups.items()])
+            fig=px.bar(vals,x='Vaga',y='Liquidado (FCFA)',text_auto='.2s',color_discrete_sequence=['#176083'])
+            fig.update_layout(height=290,margin=dict(l=5,r=5,t=8,b=22),plot_bgcolor='white',paper_bgcolor='rgba(0,0,0,0)',xaxis_title='',yaxis_title='FCFA')
             st.plotly_chart(fig,use_container_width=True)
-        else:st.info('Não foram encontrados pagamentos acessíveis.')
-    with r2:
-        section('Reclamações e tratamento','Seguimento associado pelo código da reclamação')
-        rr=estado_reclamacoes(r)
-        labels=['Com tratamento identificado','Sem tratamento identificado']
-        values=[rr['com_tratamento'],rr['sem_tratamento']]
-        if sum(values):
-            fig=px.pie(names=labels,values=values,hole=.69,color_discrete_sequence=['#2e908d','#d9a65e'])
-            fig.update_traces(textinfo='percent',textposition='inside')
-            fig.update_layout(height=255,margin=dict(l=0,r=0,t=0,b=2),legend=dict(orientation='h',y=-.13,x=0,font_size=10))
+        else:st.info('Ainda sem pagamentos disponíveis.')
+    with right:
+        section('Situação das reclamações')
+        cr=estado_reclamacoes(r)
+        if cr['registadas']:
+            fig=px.pie(names=['Com tratamento','Sem tratamento identificado'],values=[cr['com_tratamento'],cr['sem_tratamento']],hole=.66,color_discrete_sequence=['#239A8D','#D5A764'])
+            fig.update_layout(height=270,margin=dict(l=2,r=2,t=3,b=5),legend=dict(orientation='h',y=-.17,x=0,font_size=10))
             st.plotly_chart(fig,use_container_width=True)
-        else:st.info('Sem reclamações acessíveis.')
-        st.caption(f"{rr['tratamentos_orfaos']} tratamento(s) sem reclamação associada no conjunto consultado")
-    st.divider()
-    section('Pontos de atenção para a coordenação','Controlos importantes sem transformar a página inicial numa lista de dados')
-    a,b,c=st.columns(3)
-    with a:st.info(f"**{s.get('pap_sem_par',0)} identidades sem atualização PAR**\n\nIncluem PAP das listas recentes e identidades ainda por ligar.")
-    with b:st.info(f"**{len(r.get('duplicados',[]))} pares de possível duplicação**\n\nA repetição do nome não é suficiente para fundir dois PAP.")
-    with c:st.info(f"**{len(falhas)} fontes Kobo com erro**\n\nConsultar a área Ligações Kobo se algum indicador estiver parcial.")
+        else:st.info('Sem reclamações disponíveis.')
+    with st.expander('Sobre os dados e os indicadores'):
+        st.write('PAP únicos: identidades confirmadas pela atualização do PAR, acrescidas dos beneficiários das listas recentes que ainda não estavam associados. Bens e pagamentos contam-se separadamente. A vaga só é atribuída quando registada. A ausência de associação entre valores pagos e obrigações não significa saldo zero nem pagamento pendente.')
+        st.caption('Atualizado: '+p['atualizado']+' · Dados Kobo')
 
 elif pagina=='Ficha individual do PAP':
-    panel_intro('Ficha individual do PAP','Uma pessoa, vários bens, várias compensações e vários pagamentos — sem apagar os registos originais.')
+    panel_intro('Ficha do PAP','Identificação, bens afetados, compensações e pagamentos num único lugar.')
     if not fichas:st.warning('Ainda não há identidades carregadas.')
     else:
-        query=st.text_input('Pesquisar pelo nome, ID, código do PAP, documento, telefone ou localidade',placeholder='Introduz um nome ou código...')
+        query=st.text_input('Pesquisar pelo nome, ID, código do PAP ou localidade',placeholder='Introduz um nome ou código...')
         filtro=st.selectbox('Situação da confirmação',['Todos','Atualizado','Sem atualização PAR'])
         candidatos=[x for x in fichas if (filtro=='Todos' or x.get('PAR')==filtro)]
         if query:
             q=nome(query)
-            candidatos=[x for x in candidatos if q in nome(' '.join(str(x.get(k,'')) for k in ('Nome','ID','Código PAP','Documento','Telefone','Localidade')))]
+            candidatos=[x for x in candidatos if q in nome(' '.join(str(x.get(k,'')) for k in ('Nome','ID','Código PAP','Localidade')))]
         st.caption(f'{len(candidatos)} identidade(s) encontradas. IDs operacionais provisórios; não são identificadores definitivos de cadastro.')
         if candidatos:
             opcoes={x['ID']:x for x in candidatos}
@@ -924,8 +930,7 @@ elif pagina=='Ficha individual do PAP':
             c4.metric('Compensações previstas associadas',row['Referências financeiras associadas'])
             with st.container(border=True):
                 st.markdown('**Identificação**')
-                st.write({'Código histórico':row.get('Código PAP') or '—','Documento':row.get('Documento') or '—',
-                          'Telefone':row.get('Telefone') or '—','Região':row.get('Região') or '—',
+                st.write({'Código histórico':row.get('Código PAP') or '—','Região':row.get('Região') or '—',
                           'Sector':row.get('Sector') or '—','Localidade':row.get('Localidade') or '—'})
             tabs=st.tabs(['Bens afetados','Compensações previstas','Pagamentos recebidos','Referências da identidade'])
             with tabs[0]:table([x for x in bens if x.get('PAP')==chosen],height=330)
@@ -939,17 +944,36 @@ elif pagina=='Ficha individual do PAP':
                 st.caption('Só são somados a esta ficha os pagamentos cuja identidade foi associada de forma suficientemente forte.')
             with tabs[3]:
                 source=next((x for x in r['pessoas'] if x['ID']==chosen),{})
-                for ref in source.get('Observações',[]):st.code(ref)
-                st.caption('Reclamações sem identificador comum não são associadas apenas pela coincidência do nome.')
+                st.caption('Os códigos históricos são preservados no motor de conciliação; os identificadores técnicos não são publicados.')
 
 elif pagina=='Bens e compensações':
-    panel_intro('Bens afetados e compensações','Inventário do PAR confirmado e reavaliações recentes são fontes distintas.')
+    panel_intro('Bens e compensações','Inventário dos bens afetados e valores previstos por tipo de perda.')
+    itens_categorias=categorias_roster(bens)
+    quantidades=Counter(x.get('PAP') for x in bens if x.get('PAP'))
+    q1,q2,q3=st.columns(3)
+    q1.metric('PAP com bens no PAR',len(quantidades))
+    q2.metric('PAP com 2 ou mais bens',sum(n>=2 for n in quantidades.values()))
+    q3.metric('Categorias de bens',len(set(x['Categoria'] for x in itens_categorias)))
+    nb=st.selectbox('Número de bens afetados por PAP',['Todos','1','2','3','4 ou mais'],key='filtro_n_bens')
+    cats=st.multiselect('Categorias de bens',['Árvores','Infraestruturas','Terrenos','Subsistência e rendimentos','Outros bens'],key='cats_bens')
+    def bem_valido(x):
+        n=quantidades.get(x.get('PAP'),0)
+        return (not cats or x.get('Categoria') in cats) and (nb=='Todos' or nb=='4 ou mais' and n>=4 or nb!='4 ou mais' and n==int(nb))
+    itens_categorias=[x for x in itens_categorias if bem_valido(x)]
+    with st.expander('PAP por número de bens / compensações'):
+        por_comp=Counter(x.get('PAP associado') for x in prev if x.get('PAP associado'))
+        labels={x.get('ID'):x.get('Nome') for x in fichas}
+        resumo_bens=[]
+        for pid in sorted(set(quantidades)|set(por_comp)):
+            n=quantidades.get(pid,0)
+            if nb!='Todos' and (n<4 if nb=='4 ou mais' else n!=int(nb)):
+                continue
+            resumo_bens.append({'PAP':pid,'Nome':labels.get(pid,'PAP sem atualização'), 'Bens no PAR':n, 'Compensações previstas':por_comp.get(pid,0)})
+        table(resumo_bens,height=320)
     tab_b,tab_p=st.tabs(['Inventário de bens','Lista financeira prevista'])
     with tab_b:
-        st.metric('Linhas de bens registadas',len(bens))
-        tipos=sorted(set(str(x.get('Tipo') or '') for x in bens if x.get('Tipo')))
-        chosen=st.multiselect('Tipo de bem',tipos,default=[])
-        rows=[x for x in bens if not chosen or x.get('Tipo') in chosen]
+        st.metric('Bens apresentados pelos filtros',len(itens_categorias))
+        rows=itens_categorias
         table(rows,height=440)
         export(rows,'PCN_bens_par.csv','export_bens')
     with tab_p:
@@ -968,7 +992,7 @@ elif pagina=='Bens e compensações':
         else:st.warning('A lista de recibos da Media Kobo ainda não foi obtida. O inventário PAR continua disponível.')
 
 elif pagina=='Pagamentos e vagas':
-    panel_intro('Pagamentos e vagas','Registos Kobo com montante positivo são tratados como compensações liquidadas.')
+    panel_intro('Pagamentos e vagas','Evolução dos pagamentos realizados e das vagas de compensação.')
     a,b,c=st.columns(3)
     a.metric('Operações positivas',s.get('pagamentos_positivos',0))
     b.metric('Montante liquidado registado',money(s.get('pago',0)))
@@ -984,7 +1008,7 @@ elif pagina=='Pagamentos e vagas':
     st.info('O formulário histórico foi utilizado em vários momentos. Não se atribui automaticamente a 1.ª vaga aos seus pagamentos. Vários pagamentos ao mesmo PAP podem ser legítimos.')
 
 elif pagina=='Reclamações e tratamentos':
-    panel_intro('Reclamações e respetivo tratamento','Ligações pelo código da reclamação; registos sensíveis protegidos.')
+    panel_intro('Reclamações e tratamento','Situação das reclamações recebidas e medidas de resolução.')
     ss=estado_reclamacoes(r)
     a,b,c,d=st.columns(4)
     a.metric('Reclamações',ss['registadas'])
@@ -1001,10 +1025,10 @@ elif pagina=='Reclamações e tratamentos':
             tratamento=[x for x in r['tratamentos'] if str(x.get('ID reclamação') or '')==escolhido]
             section('Etapas de tratamento — '+escolhido)
             table(tratamento,height=275)
-    st.caption('Uma reclamação pode ter vários tratamentos. Uma reclamação sem tratamento identificado pode estar pendente de sincronização ou não ter sido acompanhada neste formulário.')
+    st.caption('Uma reclamação pode ter vários tratamentos. Os casos reservados não divulgam elementos de identificação pessoal.')
 
-elif pagina=='Qualidade e duplicações':
-    panel_intro('Qualidade dos dados','Revisão concentrada nos conflitos, sem eliminar registos nem juntar pessoas apenas por nomes iguais.')
+elif pagina=='Qualidade dos dados':
+    panel_intro('Qualidade dos dados','Registos com identificação por confirmar e possíveis correspondências.')
     a,b,c,d=st.columns(4)
     a.metric('Pares suspeitos',len(r.get('duplicados',[])))
     b.metric('PAP sem atualização PAR',s.get('pap_sem_par',0))
@@ -1019,16 +1043,15 @@ elif pagina=='Qualidade e duplicações':
     with t4:table(r.get('repetidos_lista',[]),height=380)
     st.warning('Um possível duplicado não deve ser fundido só pelo nome. Rever documento, telefone, códigos antigos e natureza dos bens antes de confirmar a identidade.')
 
-elif pagina=='Ligações Kobo':
-    panel_intro('Fontes Kobo e sincronização','Diagnóstico de acesso aos cinco formulários e ao CSV de compensações previsto.')
+elif pagina=='Fontes e atualização':
+    panel_intro('Fontes e atualização','Situação da sincronização dos formulários KoboToolbox.')
     table(status,height=280)
     st.markdown('**Lista de compensações anexada ao formulário recente**')
     st.info(p['media'])
     st.caption('Servidor configurado: '+base)
-    st.caption('A chave KOBO_TOKEN está nas Secrets e não é apresentada na interface.')
-    form=[{'Fonte':label,'UID':uid} for label,uid in FORMULARIOS.values()]
-    table(form,height=270)
+    st.caption('Atualização através de fontes KoboToolbox.')
+
     st.info('Os dados são consultados por API. Não é necessário publicar Excel ou dados dos PAP no GitHub. O carregamento é atualizado a cada cinco minutos ou através do comando Sincronizar Kobo.')
 
 st.divider()
-st.caption('PCN/PRAE · V6 integral reconstruída · Apenas para uso interno · Os IDs calculados em sessão são provisórios e requerem registo mestre persistente para serem definitivos.')
+st.caption('PCN · Monitorização das compensações e reclamações · Dados atualizados a partir do KoboToolbox.')

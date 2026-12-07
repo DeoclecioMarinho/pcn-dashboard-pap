@@ -1,44 +1,17 @@
-# PCN · Sistema Integrado de Seguimento V6 — Web profissional
+# PCN — Portal público de compensações (V6.1)
 
-Aplicação Streamlit para os cinco formulários KoboToolbox. **Não inclui dados pessoais nem token.**
+Site de consulta por API dos cinco formulários Kobo. Público, sem palavra-passe de entrada. Apenas `KOBO_TOKEN` e `KOBO_BASE_URL` nas Secrets do Streamlit Cloud. Nunca publicar token ou bases de dados.
 
-## Configuração
+## Instalação
+1. Substituir app.py e requirements.txt no GitHub, com commit.
+2. Confirmar que as Secrets contêm KOBO_TOKEN e KOBO_BASE_URL. APP_PASSWORD não é necessária para esta versão.
+3. Reiniciar a app no Streamlit Cloud.
 
-Coloca **app.py**, **requirements.txt** e **.gitignore** na raiz do repositório GitHub. O sistema é autocontido: já não importa `kobo_api.py`, `motor.py` ou `analise.py`. Podes remover os ficheiros antigos do repositório para evitar confusões.
+## Proteção de dados
+O portal mostra nomes e informações relativas às compensações, mas omite números de documento, contactos, coordenadas e detalhes sensíveis. Rever autorização e regras locais antes da publicação externa. A classificação automática de reclamações reservadas deve ser auditada com a equipa.
 
-Streamlit Cloud → Manage app → Settings → Secrets:
+## Indicadores
+Total operacional de PAP = confirmados na atualização PAR + novos da lista de compensações sem ligação demonstrada ao PAR. Este número continua provisório até existir identidade mestre persistente. Pagamentos positivos Kobo são considerados liquidados. Os saldos não são calculados sem reconciliação por obrigação.
 
-```toml
-APP_PASSWORD = "ESCOLHE_TUA_PALAVRA_PASSE"
-KOBO_TOKEN = "TOKEN_NOVO_DO_KOBO"
-KOBO_BASE_URL = "https://kf.kobotoolbox.org"
-# VIEWER_PASSWORD = "OUTRA_PALAVRA_PASSE"
-```
-
-O endereço base tem de corresponder ao servidor real dos formulários. Faz commit e reboot da aplicação. O token não deve ser partilhado no GitHub. Protege a aplicação e o acesso ao repositório, pois os dados incluem documentos, contactos, informações financeiras e reclamações.
-
-## Cinco formulários
-
-- Atualização do PAR: `aoVP6hNo7AVnZHfn4wfRXi`
-- Pagamento histórico Lote I: `aT8W7Hx5DMt89PLPv5Tjqp`
-- Pagamento recente: `agy224ftGKYtHtwxx6VMUe`
-- Registo reclamações: `aZY9JySfeYVp6t8GuwKrok`
-- Tratamento reclamações: `aR6oJHJxqMy4wTBL58Jb9f`
-
-A lista de compensações será lida de `lista_pagamentos_vaga2.csv` no **Media** do formulário recente. Se não estiver disponível, os pagamentos históricos e as reclamações continuam consultáveis, mas os valores previstos não são apresentados como completos.
-
-## Definições e limitações
-
-O PAR 2022 é referência histórica; a confirmação do PAP vem do formulário de atualização, quando existente. PAP novos da reavaliação recente são conservados como identidades provisórias, não descartados.
-
-Um PAP pode ter vários bens e várias operações de pagamento. Valores positivos registados no Kobo são liquidados. **Montantes previstos** e **montantes liquidados** não são automaticamente subtraídos para produzir saldo ou taxa de execução: só uma correspondência comprovada por obrigação permite essa operação.
-
-O PCN é a entidade pagadora das compensações de origem PCN e PRAE. A vaga do formulário histórico não é assumida automaticamente.
-
-IDs gerados automaticamente em sessão são operacionais, não definitivos: para edições, correções e decisões de reconciliação persistentes, será necessária base mestre privada.
-
-Trata-se de uma aplicação de consulta, não de registo de pagamentos. Não altera dados do Kobo.
-
-## Testes
-
-O código foi verificado por compilação Python e o motor por testes com dados sintéticos. O servidor Kobo real e o ambiente Streamlit Cloud ainda dependem de validação na instalação.
+## Limitações
+Requer validação da ligação autenticada ao Kobo e do CSV de recibos anexado na Media. Grupos de bens com várias submissões não devem ser confundidos com PAP únicos. O filtro de vaga afeta os pagamentos e não o universo de PAP.
