@@ -1,6 +1,7 @@
 .streamlit/secrets.toml
 .env
-data/
-*.db
-*.sqlite
 __pycache__/
+*.pyc
+*.xlsx
+*.csv
+*.xls

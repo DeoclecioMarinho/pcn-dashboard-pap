@@ -259,7 +259,7 @@ def observacao(rec: dict, fonte: str, i: int) -> dict:
         "regiao": txt(procurar(rec, "regiao", "Região")),
         "sector": txt(procurar(rec, "sector", "Sector", "setor")),
         "localidade": txt(procurar(rec, "localidade", "Selecione a localidade", "novalocalidade")),
-        "data": txt(procurar(rec, "_submission_time", "end", "data_pagamento", "start")),
+        "data": txt(procurar(rec, "data_pagamento", "data_de_pagamento", "Data do pagamento", "data_efetiva_pagamento", "_submission_time", "end", "start")),
     }
 
 
@@ -312,6 +312,8 @@ def pagamentos_de(obs: dict) -> dict | None:
     return {"PAP": "", "Referência": obs["ref"], "Data": obs["data"],
             "Montante (FCFA)": valor, "Liquidação": "Liquidado" if valor is not None and valor > 0 else "Montante a verificar",
             "Fonte": "Pagamento histórico" if obs["fonte"] == "pagamentos_anteriores" else "Pagamento recente",
+            "Data do registo": txt(procurar(obs["raw"], "_submission_time", "end")),
+            "Data efetiva declarada": txt(procurar(obs["raw"], "data_pagamento", "data_de_pagamento", "Data do pagamento", "data_efetiva_pagamento")),
             "Vaga": (txt(procurar(obs["raw"],"vaga_pagamento", "vaga", "onda_pagamento", "fase_pagamento")) or "Por identificar"),
             "Bens/Componentes": txt(procurar(obs["raw"],"Tipos_de_ativos_compensados", "tipos_de_ativos", "tipo_de_compensacao")),
             "Meio": txt(procurar(obs["raw"],"Forma_de_pagamento", "forma_de_pagamento")),
@@ -589,39 +591,128 @@ def agregados(resultado, previstos):
 
 
 def incluir_identidades_das_listas(resultado, previsoes):
-    """Exibe PAP recentes não atualizados sem os declarar confirmados no PAR.
+    """Universo operacional: PAR atualizado + pagamentos reais + lista aprovada.
 
-    Associa apenas registos com documento+nome ou telefone+nome idênticos;
-    sem isso, conserva uma identidade provisória por recibo.
+    O identificador do recibo liga a previsão ao PAP de um pagamento já
+    reconciliado; nome isolado nunca identifica duas pessoas como uma só.
     """
+    pessoas = resultado['pessoas']
+    por_id={x['ID']:x for x in pessoas}
+    pagos_por_recibo=defaultdict(set)
+    for pag in resultado['pagamentos']:
+        codigo=_n(pag.get('Código recibo'))
+        pid=pag.get('PAP','')
+        if codigo and pid in por_id:
+            pagos_por_recibo[codigo].add(pid)
+    por_doc=defaultdict(set); por_tel=defaultdict(set)
+    for pe in pessoas:
+        if pe.get('Documento') and pe.get('Nome'):
+            por_doc[(documento(pe['Documento']),nome(pe['Nome']))].add(pe['ID'])
+        if pe.get('Telefone') and pe.get('Nome'):
+            por_tel[(telefone(pe['Telefone']),nome(pe['Nome']))].add(pe['ID'])
     created={}
     for rec in previsoes:
         if rec.get('PAP associado'):
             continue
         name=nome(rec.get('Nome'))
         doc=documento(rec.get('Documento'))
-        phone=str(rec.get('Telefone') or '')
-        code=str(rec.get('Código recibo') or '')
-        if name and doc: key='DOC|'+doc+'|'+name
-        elif name and phone: key='TEL|'+phone+'|'+name
-        else: key='REC|'+code
+        phone=telefone(rec.get('Telefone'))
+        code=_n(rec.get('Código recibo'))
+        matches=pagos_por_recibo.get(code,set()) if code else set()
+        if len(matches)==1:
+            candidate=next(iter(matches))
+            pe=por_id[candidate]
+            # Se houver nomes contraditórios, suspender a associação.
+            if not name or not pe.get('Nome') or nome(pe['Nome'])==name:
+                rec['PAP associado']=candidate
+                rec['Estado associação']='Recibo associado a pagamento do PAP'
+                continue
+        matches=(por_doc.get((doc,name),set()) if doc and name else set())
+        if not matches and phone and name:
+            matches=por_tel.get((phone,name),set())
+        if len(matches)==1:
+            rec['PAP associado']=next(iter(matches))
+            rec['Estado associação']='Identidade coincidente em fonte existente'
+            continue
+        # Fichas da mesma pessoa na lista: usar apenas documento+nome ou telefone+nome.
+        if doc and name:key='DOC|'+doc+'|'+name
+        elif phone and name:key='TEL|'+phone+'|'+name
+        else:key='REC|'+(code or sha256(str(rec).encode()).hexdigest())
         if key not in created:
             uid='PAP-LISTA-'+sha256(key.encode('utf-8')).hexdigest()[:10].upper()
             person={'ID':uid,'Nome':rec.get('Nome') or '(sem nome)',
-                'Documento':doc,'Telefone':phone,'Código PAP':code,
-                'Região':rec.get('Região') or '','Sector':rec.get('Sector') or '',
-                'Localidade':rec.get('Localidade') or '',
-                'PAR':'Sem atualização PAR','Registos fonte':0,'Observações':[]}
-            created[key]=person
-            resultado['pessoas'].append(person)
-        pers=created[key]
-        pers['Registos fonte']+=1
-        pers['Observações'].append('lista_recibos:'+code)
-        rec['PAP associado']=pers['ID']
-        rec['Estado associação']='Identidade provisória — somente lista recente'
-    resultado['stats']['pap']=len(resultado['pessoas'])
-    resultado['stats']['pap_sem_par']=sum(p.get('PAR')!='Atualizado' for p in resultado['pessoas'])
+                    'Documento':doc,'Telefone':phone,'Código PAP':rec.get('Código mestre origem') or code,
+                    'Região':rec.get('Região') or '','Sector':rec.get('Sector') or '',
+                    'Localidade':rec.get('Localidade') or '',
+                    'PAR':'Sem atualização PAR','Registos fonte':0,'Observações':[]}
+            created[key]=person;pessoas.append(person);por_id[uid]=person
+        person=created[key]
+        person['Registos fonte']+=1
+        person['Observações'].append('lista_recibos:'+code)
+        rec['PAP associado']=person['ID']
+        rec['Estado associação']='Identidade adicional da lista definitiva'
+    resultado['stats']['pap']=len(pessoas)
+    resultado['stats']['pap_sem_par']=sum(p.get('PAR')!='Atualizado' for p in pessoas)
     return previsoes
+
+
+def interpretar_data(valor):
+    """Data local de pagamento, não a data de sincronização ou publicação."""
+    from datetime import date
+    if not valor:return None
+    try:
+        if isinstance(valor,(int,float)) or (isinstance(valor,str) and valor.replace('.','',1).isdigit() and '.' in valor):
+            numero=float(valor)
+            if 20000<=numero<=90000:
+                value=pd.to_datetime(numero,unit='D',origin='1899-12-30',utc=True)
+                return value.date()
+        raw=str(valor).strip()
+        formato_dia=not bool(re.match(r'^\d{4}-\d{2}-\d{2}',raw))
+        value=pd.to_datetime(valor,dayfirst=formato_dia,errors='coerce',utc=True)
+        return None if pd.isna(value) else value.date()
+    except (ValueError,TypeError,OverflowError):return None
+
+
+def preparar_vagas(pagamentos, definicoes=None, separacao_dias=21):
+    """Vagas oficiais por intervalo configurado; grupos temporais são provisórios.
+
+    definicoes: [{nome:'1.ª vaga',inicio:'2025-01-01',fim:'2025-01-31'}, ...]
+    Os cortes inferidos NÃO são uma atribuição oficial a vaga.
+    """
+    from datetime import timedelta
+    definicoes=definicoes or []
+    intervalos=[]
+    for d in definicoes:
+        if not isinstance(d,dict):continue
+        inicio=interpretar_data(d.get('inicio'))
+        fim=interpretar_data(d.get('fim'))
+        if inicio and fim and inicio<=fim and d.get('nome'):
+            intervalos.append((str(d['nome']),inicio,fim))
+    # Períodos detectados pela atividade histórica; permitem validar limites reais.
+    datas=sorted(set(interpretar_data(p.get('Data')) for p in pagamentos)-{None})
+    grupos=[]
+    for dia in datas:
+        if not grupos or (dia-grupos[-1][-1]).days>separacao_dias:
+            grupos.append([dia])
+        else:grupos[-1].append(dia)
+    periodos=[{'Período':f'Período {i} (por validar)','Início':x[0].isoformat(),
+               'Fim':x[-1].isoformat(),
+               'Operações':sum(interpretar_data(p.get('Data')) in set(x) for p in pagamentos)}
+              for i,x in enumerate(grupos,1)]
+    conflitos=[]
+    for p in pagamentos:
+        dt=interpretar_data(p.get('Data'))
+        explicita=str(p.get('Vaga') or '').strip()
+        if explicita=='Por identificar':explicita=''
+        matches=[n for n,a,b in intervalos if dt and a<=dt<=b]
+        p['Vaga original']=explicita or 'Não indicada'
+        p['Vaga']=explicita if explicita else (matches[0] if len(matches)==1 else 'Por identificar')
+        p['Método vaga']='Declarada no Kobo' if explicita else ('Intervalo validado' if len(matches)==1 else 'Por validar')
+        p['Período cronológico']=next((x['Período'] for x in periodos if dt and x['Início']<=dt.isoformat()<=x['Fim']),'Sem data válida')
+        if (len(matches)>1 or (explicita and matches and explicita not in matches)):
+            conflitos.append({'Pagamento':p['Referência'],'Data':p.get('Data'),
+                              'Vaga declarada':explicita,'Vagas do período':', '.join(matches)})
+    return periodos,conflitos
 
 # ===== STREAMLIT WEB =====
 """PCN/PRAE V6 — sistema integrado Web. Sem bases locais privadas no GitHub."""
@@ -734,10 +825,10 @@ def section(title,detail=None):
     if detail:st.caption(detail)
 
 
-def headline_card(label,value,note=''):
+def headline_card(label,value,note='',explain=''):
     import html as _html
-    label=_html.escape(str(label));value=_html.escape(str(value));note=_html.escape(str(note))
-    st.markdown(f'<div class="pcn-hcard"><div class="pcn-hlabel">{label}</div><div class="pcn-hvalue">{value}</div><div class="pcn-hfoot">{note}</div></div>',unsafe_allow_html=True)
+    label=_html.escape(str(label));value=_html.escape(str(value));note=_html.escape(str(note));explain=_html.escape(str(explain or note),quote=True)
+    st.markdown(f'<div class="pcn-hcard"><div class="pcn-hlabel">{label} <abbr title="{explain}" style="cursor:help;text-decoration:none;color:#6591a2;font-size:1rem">ⓘ</abbr></div><div class="pcn-hvalue">{value}</div><div class="pcn-hfoot">{note}</div></div>',unsafe_allow_html=True)
 
 
 def concise_money(v):
@@ -753,6 +844,14 @@ def panel_intro(title,subtitle):
     st.markdown('<div class="pcn-hero"><h2>'+title+'</h2><p>'+subtitle+'</p></div>',unsafe_allow_html=True)
 
 
+def secret_vagas():
+    """[ [VAGAS_PAGAMENTO] ] não é TOML válido; usar [[VAGAS_PAGAMENTO]]."""
+    try:
+        value=st.secrets.get('VAGAS_PAGAMENTO',[])
+        return [dict(x) for x in value] if isinstance(value,(list,tuple)) else []
+    except (FileNotFoundError,KeyError,RuntimeError,TypeError):return []
+
+
 def get_data(base,token):
     with st.spinner("A sincronizar dados de cinco formulários Kobo..."):
         fontes,estados=carregar(base,token)
@@ -763,11 +862,14 @@ def get_data(base,token):
             # A falha de uma lista externa não impede as restantes áreas de funcionar.
             previstos=[];estado=f"Indisponível: {type(e).__name__}. Verificar anexo e servidor."
         data=enriquecer_previsoes(data,previstos)
+        configuracao=secret_vagas()
+        periodos,conflitos=preparar_vagas(data["pagamentos"],configuracao)
         consolidado=construir_indice(data)
         consolidado=incluir_identidades_das_listas(data,consolidado)
         fichas=resumo_por_pessoa(data,consolidado)
         return {'raw':data,'previstos':consolidado,'fichas':fichas,'estado':estados,'media':estado,
-                'atualizado':datetime.now(timezone.utc).strftime('%d/%m/%Y, %H:%M UTC')}
+                'atualizado':datetime.now(timezone.utc).strftime('%d/%m/%Y, %H:%M UTC'),
+                'periodos':periodos,'conflitos_vaga':conflitos,'vagas_configuradas':bool(configuracao)}
 
 
 token=secret('KOBO_TOKEN')
@@ -821,7 +923,7 @@ if falhas:
 if pagina=='Visão geral':
     st.markdown('<div class="pcn-hero"><div class="pcn-kicker" style="color:#b0d9dd">PROJETO DE CONECTIVIDADE NORTE</div><h2>Compensações e reassentamento · Lote I</h2><p>Estrada Safim – Bula – São Vicente – Antotinha | Origem PCN / PRAE · Entidade pagadora PCN</p></div>',unsafe_allow_html=True)
     # O filtro da vaga altera as métricas de pagamentos; o universo PAP não muda.
-    sl1,sl2,sl3,sl4=st.columns([1.2,1.2,1.1,1.1])
+    sl1,sl2,sl3,sl4,sl5=st.columns([1.1,1.1,1.1,1.1,1])
     vagas=sorted({str(x.get('Vaga') or 'Por identificar') for x in pagos})
     vaga=sl1.selectbox('Vaga de pagamento',['Todas']+vagas,key='kpi_vaga')
     origens=sorted({str(x.get('Origem') or 'Não indicada') for x in prev})
@@ -829,8 +931,17 @@ if pagina=='Visão geral':
     tipos=sorted({categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or '')) for x in prev})
     tipo=sl3.selectbox('Tipo de bem',['Todos']+tipos,key='kpi_tipo')
     local=sl4.selectbox('Localização',['Todas']+sorted({str(x.get('Localidade')) for x in prev if x.get('Localidade')}),key='kpi_local')
+    numero_bens=sl5.selectbox('N.º bens do PAP',['Todos','1','2','3','4 ou mais'],key='kpi_num_bens')
     ps=[x for x in pagos if vaga=='Todas' or str(x.get('Vaga') or 'Por identificar')==vaga]
     fin=[x for x in prev if (origem=='PCN e PRAE' or str(x.get('Origem') or 'Não indicada')==origem) and (tipo=='Todos' or categoria_bem(str(x.get('Categoria') or '')+' '+str(x.get('Bem') or ''))==tipo) and (local=='Todas' or str(x.get('Localidade'))==local)]
+    # Filtro n.º bens: só o inventário PAR permite contar bens físicos com segurança.
+    contagem_bens=Counter(b.get('PAP') for b in bens if b.get('PAP'))
+    if numero_bens!='Todos':
+        def quantidade_valida(pid):
+            n=contagem_bens.get(pid,0)
+            return n>=4 if numero_bens=='4 ou mais' else n==int(numero_bens)
+        fin=[x for x in fin if quantidade_valida(x.get('PAP associado'))]
+        ps=[x for x in ps if quantidade_valida(x.get('PAP'))]
     # Pagamentos antigos sem categoria/origem explícita mantêm-se no total geral.
     if tipo!='Todos':ps=[x for x in ps if categoria_bem(str(x.get('Bens/Componentes') or ''))==tipo]
     bycod={str(x.get('Código recibo')) for x in fin}
@@ -839,20 +950,21 @@ if pagina=='Visão geral':
     valor=sum(float(x.get('Montante (FCFA)') or 0) for x in ps if (x.get('Montante (FCFA)') or 0)>0)
     pay_paps={str(x.get('PAP')) for x in ps if (x.get('Montante (FCFA)') or 0)>0 and x.get('PAP') not in ('','Por conciliar',None)}
     pap_atualizados={x.get('ID') for x in r['pessoas'] if x.get('PAR')=='Atualizado'}
-    pap_novos={x.get('PAP associado') for x in prev if x.get('PAP associado') and x.get('PAP associado') not in pap_atualizados}
-    pap_total=len(pap_atualizados | pap_novos)
+    pap_novos={x['ID'] for x in r['pessoas'] if x.get('PAR')!='Atualizado'}
+    pap_total=len(r['pessoas'])
     # A seleção de vaga não altera o universo mestre.
     c1,c2,c3,c4=st.columns(4)
-    with c1:headline_card('PAP no universo operacional',f'{pap_total:,}'.replace(',',' '),'Atualização PAR + novos identificados')
-    with c2:headline_card('PAP que receberam',str(len(pay_paps)),'Pessoas ligadas a pagamentos da seleção')
-    with c3:headline_card('Montante liquidado',concise_money(valor)+' FCFA','Pagamentos registados no Kobo')
-    with c4:headline_card('Compensações previstas',concise_money(sum(float(x.get('Previsto (FCFA)') or 0) for x in fin))+' FCFA','Lista das avaliações recentes')
+    with c1:headline_card('PAP no universo operacional',f'{pap_total:,}'.replace(',',' '),'Atualização PAR + listas + beneficiários pagos')
+    with c2:headline_card('PAP que receberam',str(len(pay_paps)),'Pessoas únicas com pagamento positivo', 'Um PAP conta uma vez, mesmo que tenha recebido várias operações em vagas diferentes.')
+    with c3:headline_card('Montante liquidado',concise_money(valor)+' FCFA','Soma de pagamentos efetivos','Só montantes positivos dos dois formulários Kobo; não é o valor previsto.')
+    with c4:headline_card('Compensações previstas',concise_money(sum(float(x.get('Previsto (FCFA)') or 0) for x in fin))+' FCFA','Lista atual de valores aprovados', 'Valores das listas recentes; não equivalem ao saldo ainda por pagar.')
+    if len(pay_paps)>pap_total:st.error('Incoerência: PAP pagos acima do universo operacional. Rever identidades e pagamentos.')
     if not prev:st.info('A lista financeira do Kobo ainda não está acessível; os PAP das novas listas e as compensações previstas podem estar incompletos.')
     st.markdown('<div style="height:13px"></div>',unsafe_allow_html=True)
     c1,c2,c3,c4=st.columns(4)
-    with c1:headline_card('PAP confirmados',len(pap_atualizados),'Identidades após atualização do PAR')
-    with c2:headline_card('Novos PAP identificados',len(pap_novos),'Das listas recentes, não repetidos no PAR')
-    with c3:headline_card('Operações de pagamento',sum((x.get('Montante (FCFA)') or 0)>0 for x in ps),'Uma pessoa pode ter várias operações')
+    with c1:headline_card('PAP confirmados',len(pap_atualizados),'Pessoas únicas da atualização do PAR')
+    with c2:headline_card('Novos PAP identificados',len(pap_novos),'Listas e pagamentos ainda ausentes do PAR')
+    with c3:headline_card('Operações de pagamento',sum((x.get('Montante (FCFA)') or 0)>0 for x in ps),'Cada liquidação registada é uma operação','Um PAP pode receber várias vezes por bens ou momentos diferentes; não eliminar operações válidas.')
     with c4:headline_card('Reclamações registadas',len(r['reclamacoes']),'Seguimento em página própria')
     # Visualizações executivas
     left,right=st.columns([1.25,1],gap='large')
@@ -868,14 +980,9 @@ if pagina=='Visão geral':
             st.plotly_chart(fig,use_container_width=True)
         else:st.info('Sem avaliações para esta seleção.')
     with right:
-        section('PAP por número de bens')
+        section('PAP por número de bens registados no PAR')
         n_bens=Counter(x.get('PAP') for x in bens if x.get('PAP'))
-        # Complementar com bens de listas recentes para PAP sem inventário atualizado.
-        por_pap_lista=defaultdict(set)
-        for x in prev:
-            if x.get('PAP associado'):por_pap_lista[x['PAP associado']].add(str(x.get('Código recibo')))
-        for pid,refs in por_pap_lista.items():
-            if not n_bens.get(pid):n_bens[pid]=len(refs)
+        # Mostrar bens efetivamente inventariados. Recibos não são contados como bens físicos.
         faixas=Counter(('1 bem' if n==1 else '2 bens' if n==2 else '3 bens' if n==3 else '4 ou mais bens') for n in n_bens.values())
         if faixas:
             fig=px.pie(names=list(faixas),values=list(faixas.values()),hole=.66,color_discrete_sequence=['#0F4563','#22939B','#75C2B7','#D6A65E'])
@@ -902,8 +1009,8 @@ if pagina=='Visão geral':
             fig.update_layout(height=270,margin=dict(l=2,r=2,t=3,b=5),legend=dict(orientation='h',y=-.17,x=0,font_size=10))
             st.plotly_chart(fig,use_container_width=True)
         else:st.info('Sem reclamações disponíveis.')
-    with st.expander('Sobre os dados e os indicadores'):
-        st.write('PAP únicos: identidades confirmadas pela atualização do PAR, acrescidas dos beneficiários das listas recentes que ainda não estavam associados. Bens e pagamentos contam-se separadamente. A vaga só é atribuída quando registada. A ausência de associação entre valores pagos e obrigações não significa saldo zero nem pagamento pendente.')
+    with st.expander('Como interpretar os indicadores'):
+        st.write('**Total de PAP:** união de pessoas identificadas na atualização, nas listas atuais e nos pagamentos; não é a soma de submissões. **PAP compensados:** pessoas únicas com pelo menos uma operação positiva. **Operações:** um PAP pode ter vários pagamentos. **Bens:** quantidades registadas no inventário; subsistência é componente de compensação. **Previsto:** não equivale a saldo por pagar. **Vagas:** são classificadas por indicação explícita ou por intervalos aprovados de datas.')
         st.caption('Atualizado: '+p['atualizado']+' · Dados Kobo')
 
 elif pagina=='Ficha individual do PAP':
@@ -1005,7 +1112,26 @@ elif pagina=='Pagamentos e vagas':
     st.metric('Valor filtrado',money(sum(x.get('Montante (FCFA)') or 0 for x in rows if (x.get('Montante (FCFA)') or 0)>0)))
     table(rows,height=490)
     export(rows,'PCN_pagamentos.csv','export_pay')
-    st.info('O formulário histórico foi utilizado em vários momentos. Não se atribui automaticamente a 1.ª vaga aos seus pagamentos. Vários pagamentos ao mesmo PAP podem ser legítimos.')
+    section('Cronologia dos pagamentos')
+    st.caption('Os períodos abaixo são identificados pelas datas observadas e devem ser validados antes de serem designados como vagas oficiais.')
+    table(p.get('periodos',[]),height=230)
+    if p.get('vagas_configuradas'):
+        st.success('Intervalos de vagas definidos nas Secrets da aplicação.')
+    else:
+        st.caption('Para associar períodos às vagas oficiais, configurar [[VAGAS_PAGAMENTO]] nas Secrets, com nome, inicio e fim. O formulário antigo pode conter mais de uma vaga.')
+    if p.get('conflitos_vaga'):
+        with st.expander(f"Datas e vagas contraditórias ({len(p['conflitos_vaga'])})"):
+            table(p['conflitos_vaga'],height=240)
+    if pagos:
+        df_cr=pd.DataFrame([{'Data':interpretar_data(x.get('Data')),'Montante':x.get('Montante (FCFA)') or 0} for x in pagos])
+        df_cr=df_cr[df_cr['Data'].notna() & (df_cr['Montante']>0)]
+        if not df_cr.empty:
+            df_cr['Mês']=pd.to_datetime(df_cr['Data']).dt.to_period('M').astype(str)
+            evol=df_cr.groupby('Mês',as_index=False)['Montante'].sum()
+            fig=px.bar(evol,x='Mês',y='Montante',color_discrete_sequence=['#167b88'])
+            fig.update_layout(height=270,xaxis_title='',yaxis_title='Liquidado (FCFA)',margin=dict(l=0,r=8,t=8,b=0))
+            st.plotly_chart(fig,use_container_width=True)
+    st.caption('Pagamentos repetidos à mesma pessoa podem ser legítimos; o controlo de duplicações deve ser feito por obrigação e referência de operação.')
 
 elif pagina=='Reclamações e tratamentos':
     panel_intro('Reclamações e tratamento','Situação das reclamações recebidas e medidas de resolução.')
@@ -1016,8 +1142,9 @@ elif pagina=='Reclamações e tratamentos':
     c.metric('Sem tratamento identificado',ss['sem_tratamento'])
     d.metric('Tratamentos sem ligação',ss['tratamentos_orfaos'])
     codigo=st.text_input('Pesquisar pelo código da reclamação ou localização')
-    rr=[x for x in r['reclamacoes'] if not codigo or codigo.casefold() in ' '.join(str(x.get(k,'')) for k in ('ID reclamação','Região','Sector','Localidade')).casefold()]
+    rr=[x for x in r['reclamacoes'] if x.get('Privacidade')!='Reservada' and (not codigo or codigo.casefold() in ' '.join(str(x.get(k,'')) for k in ('ID reclamação','Região','Sector','Localidade')).casefold())]
     table(rr,height=360)
+    st.caption('Os casos reservados são apresentados apenas nos indicadores agregados; não aparecem na pesquisa nem nas listas públicas.')
     if rr:
         ids=sorted(set(str(x.get('ID reclamação') or '') for x in rr if x.get('ID reclamação')))
         if ids:
